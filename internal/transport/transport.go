@@ -23,7 +23,11 @@ import (
 )
 
 const BaseURL = "https://claude.ai"
-const DefaultUA = "Mozilla/5.0 (Linux; Android 14; SM-A125F) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+// DefaultUA must match the sidecar's pinned impersonate target
+// (impersonate_proxy.py DEFAULT_IMPERSONATE). Claiming Chrome/131
+// over a chrome154 TLS/HTTP2 fingerprint is a mismatch Cloudflare
+// scores; bump both together.
+const DefaultUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36"
 
 type requestIDKey struct{}
 
@@ -276,7 +280,7 @@ func ListAccounts() []string {
 	return out
 }
 
-var cookieRe = regexp.MustCompile(`(sessionKey|cf_clearance)=([^;\s'"]+)`)
+var cookieRe = regexp.MustCompile(`(sessionKeyLC|sessionKey|cf_clearance|anthropic-device-id|lastActiveOrg|_cfuvid|__cf_bm)=([^;\s'"]+)`)
 
 func ParseCookieText(text string) (session, clearance string) {
 	for _, m := range cookieRe.FindAllStringSubmatch(text, -1) {
@@ -318,7 +322,17 @@ func ReadCookieFile(path string, explicit bool) (string, error) {
 		}
 		return "", nil
 	}
-	return CookieHeader(s, c), nil
+	h := CookieHeader(s, c)
+	// Preserve full-browser cookies when the user pasted them
+	// (claude2api: full cookie behaves closest to the browser).
+	seen := map[string]bool{"sessionKey": true, "cf_clearance": true}
+	for _, m := range cookieRe.FindAllStringSubmatch(string(b), -1) {
+		if !seen[m[1]] {
+			seen[m[1]] = true
+			h += "; " + m[1] + "=" + m[2]
+		}
+	}
+	return h, nil
 }
 func ResolveCookie(cookieFile, account string) (string, error) {
 	withCF := func(h string) string {
@@ -412,7 +426,7 @@ func (c *Client) headers(req *http.Request, accept string, jsonBody bool) {
 	if ua == "" {
 		ua = DefaultUA
 	}
-	major := "131"
+	major := "154"
 	if m := regexp.MustCompile(`Chrome/(\d+)`).FindStringSubmatch(ua); m != nil {
 		major = m[1]
 	}
@@ -424,9 +438,14 @@ func (c *Client) headers(req *http.Request, accept string, jsonBody bool) {
 	req.Header.Set("Origin", BaseURL)
 	req.Header.Set("Priority", "u=1, i")
 	req.Header.Set("Referer", BaseURL+"/new")
-	req.Header.Set("Sec-CH-UA", fmt.Sprintf(`"Chromium";v="%s", "Google Chrome";v="%s", "Not_A Brand";v="24"`, major, major))
-	req.Header.Set("Sec-CH-UA-Mobile", "?1")
-	req.Header.Set("Sec-CH-UA-Platform", `"Android"`)
+	if major == "154" {
+		// Exact brand list/GREASE a real Chrome 154 sends.
+		req.Header.Set("Sec-CH-UA", `"Chromium";v="154", "Google Chrome";v="154", "Not A(Brand";v="99"`)
+	} else {
+		req.Header.Set("Sec-CH-UA", fmt.Sprintf(`"Chromium";v="%s", "Google Chrome";v="%s", "Not_A Brand";v="24"`, major, major))
+	}
+	req.Header.Set("Sec-CH-UA-Mobile", "?0")
+	req.Header.Set("Sec-CH-UA-Platform", `"Windows"`)
 	req.Header.Set("Sec-Fetch-Dest", "empty")
 	req.Header.Set("Sec-Fetch-Mode", "cors")
 	req.Header.Set("Sec-Fetch-Site", "same-origin")

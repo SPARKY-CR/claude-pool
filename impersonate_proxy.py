@@ -22,7 +22,7 @@ Security:
 
 Usage:
     pip install curl_cffi
-    python3 impersonate_proxy.py [--port 8790] [--impersonate chrome]
+    python3 impersonate_proxy.py [--port 8790] [--impersonate chrome154]
 
 Then run the gateway with the sidecar enabled:
     ./claude serve --impersonate http://127.0.0.1:8790
@@ -38,8 +38,11 @@ import base64
 import hmac
 import json
 import os
+import hashlib
+import re
 import secrets
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
@@ -49,6 +52,27 @@ TOKEN_PATH = os.path.expanduser("~/.claude_impersonate_token")
 DROP_HEADERS = {"host", "content-length", "connection", "accept-encoding",
                 # Gateway correlation id: logged here, never forwarded.
                 "x-claude-gateway-request-id", "x-impersonate-token"}
+
+# Pinned, not the "chrome" alias: the alias silently moves to a
+# newer fingerprint on library upgrade (0.17.1: chrome -> chrome154)
+# while the gateway kept claiming Chrome/131 in User-Agent and
+# Sec-CH-UA, a version/platform mismatch Cloudflare can score.
+# Keep this in step with transport.DefaultUA in the Go tool.
+DEFAULT_IMPERSONATE = "chrome154"
+FALLBACK_IMPERSONATE = ("chrome131", "chrome")
+
+# curl_cffi default_headers are navigation headers. A real browser
+# fetch() to an API does not send these; sending them is a tell.
+# Setting them to None removes the preset defaults while keeping
+# the preset Accept-Encoding (gzip, deflate, br, zstd).
+NAV_ONLY_HEADERS = ("Cache-Control", "Upgrade-Insecure-Requests",
+                    "Sec-Fetch-User")
+
+# Cloudflare bot-management cookies a real browser keeps and
+# rotates across requests. Dropping them made every request look
+# like a first visit. Stored per account (keyed by cookie hash,
+# never logged) and replayed on the next request.
+CF_COOKIES = ("__cf_bm", "_cfuvid")
 
 # Literal path segments that may appear in logs. Everything else
 # (organization ids, conversation ids, any future identifier) is
@@ -144,12 +168,106 @@ def target_allowed(url):
 def make_session(impersonate):
     from curl_cffi import requests as curl_requests
 
-    return curl_requests.Session(impersonate=impersonate)
+    try:
+        return curl_requests.Session(impersonate=impersonate)
+    except Exception:
+        # Older curl_cffi without this target: fall back rather
+        # than fail, newest known first.
+        for target in FALLBACK_IMPERSONATE:
+            if target == impersonate:
+                continue
+            try:
+                return curl_requests.Session(impersonate=target)
+            except Exception:
+                continue
+        raise
+
+
+def curl_cffi_version():
+    try:
+        import curl_cffi
+        return getattr(curl_cffi, "__version__", "unknown")
+    except Exception:
+        return "missing"
+
+
+class SessionPool:
+    """One reused session per account.
+
+    A real browser reuses its connection and keeps Cloudflare's
+    rotating cookies. A fresh session per request meant a new TLS
+    handshake and no __cf_bm on every call. Sessions are keyed by
+    a hash of the Cookie header (the value itself is never stored
+    as a key or logged), capped, and locked per account because a
+    curl session is not thread-safe.
+    """
+
+    def __init__(self, factory, cap=8):
+        self._factory = factory
+        self._cap = cap
+        self._entries = {}
+        self._lock = threading.Lock()
+
+    def acquire(self, headers):
+        cookie = ""
+        for k, v in headers.items():
+            if k.lower() == "cookie":
+                cookie = v
+                break
+        key = hashlib.sha256(cookie.encode()).hexdigest()[:16]
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                if len(self._entries) >= self._cap:
+                    oldest = min(self._entries,
+                                 key=lambda k: self._entries[k]["used"])
+                    del self._entries[oldest]
+                entry = {"session": self._factory(),
+                         "lock": threading.Lock(), "cf": {},
+                         "used": time.time()}
+                self._entries[key] = entry
+            entry["used"] = time.time()
+            return entry
+
+
+def apply_cf_cookies(headers, cf):
+    """Append stored Cloudflare cookies the caller did not send."""
+    if not cf:
+        return headers
+    out = dict(headers)
+    key = next((k for k in out if k.lower() == "cookie"), "Cookie")
+    existing = out.get(key, "")
+    names = {part.split("=", 1)[0].strip()
+             for part in existing.split(";") if "=" in part}
+    extra = ["%s=%s" % (n, cf[n]) for n in CF_COOKIES
+             if n in cf and n not in names]
+    if extra:
+        out[key] = (existing + "; " if existing else "") + "; ".join(extra)
+    return out
+
+
+def capture_cf_cookies(resp_headers, cf):
+    """Store rotated __cf_bm/_cfuvid from Set-Cookie, if present."""
+    raw = ""
+    for k, v in resp_headers.items():
+        if k.lower() == "set-cookie":
+            raw = v
+            break
+    for name in CF_COOKIES:
+        m = re.search(r"(?:^|[,;]\s*)" + re.escape(name) + r"=([^;,\s]+)",
+                      raw)
+        if m:
+            cf[name] = m.group(1)
+    return cf
 
 
 def forward(session, method, url, headers, body):
     """Run one upstream request; returns the streaming response."""
     clean = {k: v for k, v in headers.items() if k.lower() not in DROP_HEADERS}
+    present = {k.lower() for k in clean}
+    for name in NAV_ONLY_HEADERS:
+        if name.lower() not in present:
+            clean[name] = None  # drop curl_cffi navigation default
     try:
         timeout = int(os.environ.get("IMPERSONATE_TIMEOUT_SECONDS", "600"))
     except ValueError:
@@ -228,10 +346,33 @@ def make_handler(token, session_factory):
                         c for c in str(value) if c.isalnum() or c in "-_")
                     request_id = cleaned[:32] or "-"
             started = time.time()
+            entry = None
+            lock = None
             try:
-                session = session_factory() if callable(session_factory) else session_factory
+                if hasattr(session_factory, "acquire"):
+                    entry = session_factory.acquire(headers)
+                    session = entry["session"]
+                    lock = entry["lock"]
+                    lock.acquire()
+                    headers = apply_cf_cookies(headers, entry["cf"])
+                elif callable(session_factory):
+                    session = session_factory()
+                else:
+                    session = session_factory
                 resp = forward(session, method, url, headers, body)
+                if entry is not None:
+                    capture_cf_cookies(resp.headers, entry["cf"])
+                    # The jar would re-send cookies merged with a
+                    # comma into the explicit Cookie header; we
+                    # replay Cloudflare cookies ourselves instead.
+                    try:
+                        session.cookies.clear()
+                    except Exception:
+                        pass
             except Exception as exc:  # upstream network failure
+                if lock is not None:
+                    lock.release()
+                    lock = None
                 # Exception type only: messages can embed URLs/ids.
                 log_line("event=upstream_error request_id=%s method=%s "
                          "path=%s error=%s duration_ms=%d"
@@ -269,6 +410,8 @@ def make_handler(token, session_factory):
                 pass
             finally:
                 resp.close()
+                if lock is not None:
+                    lock.release()
 
     return Handler
 
@@ -287,8 +430,9 @@ class SidecarServer(ThreadingHTTPServer):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--port", type=int, default=8790)
-    parser.add_argument("--impersonate", default="chrome",
-                        help="curl_cffi impersonate target (chrome, safari, edge)")
+    parser.add_argument("--impersonate", default=DEFAULT_IMPERSONATE,
+                        help="curl_cffi impersonate target (pinned chrome154; "
+                             "must match the gateway User-Agent version)")
     parser.add_argument("--log-file", default="",
                         help="append logs to this file (created chmod 600) "
                              "instead of stdout/stderr")
@@ -304,10 +448,12 @@ def main(argv=None):
                  err=True)
         return 1
     token = load_or_create_token()
+    pool = SessionPool(lambda: make_session(args.impersonate))
     server = SidecarServer(("127.0.0.1", args.port),
-                           make_handler(token, lambda: make_session(args.impersonate)))
-    log_line("Impersonate sidecar on http://127.0.0.1:%d (impersonate=%s)"
-             % (args.port, args.impersonate))
+                           make_handler(token, pool))
+    log_line("Impersonate sidecar on http://127.0.0.1:%d "
+             "(impersonate=%s curl_cffi=%s)"
+             % (args.port, args.impersonate, curl_cffi_version()))
     log_line("Local token file: %s" % TOKEN_PATH)
     try:
         server.serve_forever()

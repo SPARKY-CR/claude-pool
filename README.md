@@ -498,7 +498,9 @@ the sidecar write its own log file (created chmod 600, rotated at
 to a file instead, chmod 600 that file. Upstream timeout:
 `IMPERSONATE_TIMEOUT_SECONDS` (default 600). The Go
 tool refuses a non-loopback sidecar URL so cookie headers cannot be
-sent to another machine. `--impersonate chrome|safari|edge` on the
+sent to another machine. `--impersonate chrome154` (pinned; must match the gateway
+User-Agent version, the `chrome` alias shifts on library
+upgrades) on the
 sidecar picks the fingerprint; `IMPERSONATE_PROXY=socks5h://host:port`
 adds an upstream proxy for the sidecar's egress (the gateway's own
 `--proxy` does not apply while the sidecar is on). Streaming (SSE)

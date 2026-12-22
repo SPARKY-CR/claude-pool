@@ -249,5 +249,68 @@ class SidecarTest(unittest.TestCase):
             self.assertEqual(sidecar.load_or_create_token(path), token)
 
 
+    def test_pinned_target_matches_gateway_ua(self):
+        # The "chrome" alias shifts on library upgrade; the pinned
+        # target must stay in step with transport.DefaultUA.
+        self.assertEqual(sidecar.DEFAULT_IMPERSONATE, "chrome154")
+
+    def test_navigation_default_headers_removed(self):
+        env = {"method": "GET",
+               "url": "https://claude.ai/api/organizations",
+               "headers": {"Cookie": "sessionKey=fake"}}
+        with self.post(env) as r:
+            r.read()
+        sent = self.session.calls[0][2]["headers"]
+        for name in sidecar.NAV_ONLY_HEADERS:
+            self.assertIsNone(sent[name])
+
+    def test_cf_cookies_captured_and_replayed_per_account(self):
+        class CfSession(FakeSession):
+            pass
+        made = []
+        def factory():
+            sess = CfSession()
+            made.append(sess)
+            return sess
+        pool = sidecar.SessionPool(factory)
+        server = ThreadingHTTPServer(
+            ("127.0.0.1", 0), sidecar.make_handler("test-token", pool))
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def post(cookie):
+                env = {"method": "GET",
+                       "url": "https://claude.ai/api/organizations",
+                       "headers": {"Cookie": cookie}}
+                req = urllib.request.Request(
+                    "http://127.0.0.1:%d/forward" % port,
+                    data=json.dumps(env).encode(),
+                    headers={"Content-Type": "application/json",
+                             "X-Impersonate-Token": "test-token"},
+                    method="POST")
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    r.read()
+            # FakeResponse Set-Cookie has no cf names; seed directly.
+            entry = pool.acquire({"Cookie": "sessionKey=aaa"})
+            entry["cf"]["__cf_bm"] = "bm-value"
+            post("sessionKey=aaa")
+            post("sessionKey=bbb")
+            self.assertEqual(len(made), 2)  # one session per account
+            first = made[0].calls[0][2]["headers"]["Cookie"]
+            second = made[1].calls[0][2]["headers"]["Cookie"]
+            self.assertIn("__cf_bm=bm-value", first)
+            self.assertNotIn("__cf_bm", second)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_capture_cf_cookies_parses_set_cookie(self):
+        cf = sidecar.capture_cf_cookies(
+            {"Set-Cookie": "__cf_bm=abc123; Secure; Path=/, "
+                           "_cfuvid=xyz; Secure"}, {})
+        self.assertEqual(cf, {"__cf_bm": "abc123", "_cfuvid": "xyz"})
+
+
 if __name__ == "__main__":
     unittest.main()

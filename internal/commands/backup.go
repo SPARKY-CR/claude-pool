@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -45,7 +47,7 @@ func Backup(args []string) error {
 	}
 	if stdout {
 		fmt.Println(base64.StdEncoding.EncodeToString(data))
-		fmt.Fprintf(os.Stderr, "Encrypted backup of %d account(s) printed. Keep it private.\n", len(p.Accounts))
+		fmt.Fprint(os.Stderr, backupSummary("", p, len(data), true))
 		return nil
 	}
 	if file == "" {
@@ -54,8 +56,11 @@ func Backup(args []string) error {
 	if err := config.WritePrivate(file, data); err != nil {
 		return err
 	}
-	fmt.Printf("Encrypted backup saved: %s (%d account(s), chmod 600)\n", file, len(p.Accounts))
-	fmt.Println("Restore on Termux: claude restore " + file)
+	abs, err := filepath.Abs(file)
+	if err != nil {
+		abs = file
+	}
+	fmt.Print(backupSummary(abs, p, len(data), false))
 	return nil
 }
 
@@ -132,11 +137,8 @@ func Restore(args []string, proxy string) error {
 		}
 	}
 	saved, skipped, err := backup.Apply(p, mode, validateFn)
-	if len(saved) > 0 {
-		fmt.Printf("Restored %d account(s): %s\n", len(saved), strings.Join(saved, ", "))
-	}
-	if len(skipped) > 0 {
-		fmt.Printf("Skipped (validation failed): %s\n", strings.Join(skipped, ", "))
+	if len(saved) > 0 || len(skipped) > 0 {
+		fmt.Print(restoreSummary(saved, skipped, mode))
 	}
 	return err
 }
@@ -164,4 +166,54 @@ func readPassphrase(fromStdin bool) string {
 	}
 	fmt.Fprintln(tty)
 	return strings.TrimRight(string(buf), "\r")
+}
+
+func accountNames(p backup.Payload) []string {
+	names := make([]string, 0, len(p.Accounts))
+	for _, a := range p.Accounts {
+		names = append(names, a.Name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func backupSummary(file string, p backup.Payload, size int, stdout bool) string {
+	names := accountNames(p)
+	var b strings.Builder
+	b.WriteString("\nBackup ready\n")
+	b.WriteString("------------\n")
+	if stdout {
+		b.WriteString("Output    : printed above (copy the whole line)\n")
+	} else {
+		fmt.Fprintf(&b, "File      : %s\n", file)
+	}
+	fmt.Fprintf(&b, "Accounts  : %d (%s)\n", len(names), strings.Join(names, ", "))
+	fmt.Fprintf(&b, "Size      : %d bytes\n", size)
+	b.WriteString("Encrypted : yes - passphrase required to restore\n")
+	if stdout {
+		b.WriteString("Restore   : claude restore --stdin\n")
+		b.WriteString("Note      : paste the printed line, then enter the passphrase. Keep both private.\n")
+	} else {
+		fmt.Fprintf(&b, "Copy      : cat %s\n", file)
+		fmt.Fprintf(&b, "Restore   : claude restore %s\n", file)
+		b.WriteString("Note      : keep the file and passphrase private; without the passphrase it cannot be restored.\n")
+	}
+	return b.String()
+}
+
+func restoreSummary(saved, skipped []string, mode string) string {
+	var b strings.Builder
+	b.WriteString("\nRestore done\n")
+	b.WriteString("------------\n")
+	fmt.Fprintf(&b, "Mode      : %s\n", mode)
+	fmt.Fprintf(&b, "Restored  : %d", len(saved))
+	if len(saved) > 0 {
+		fmt.Fprintf(&b, " (%s)", strings.Join(saved, ", "))
+	}
+	b.WriteString("\n")
+	if len(skipped) > 0 {
+		fmt.Fprintf(&b, "Skipped   : %d (%s) - validation failed\n", len(skipped), strings.Join(skipped, ", "))
+	}
+	b.WriteString("Check     : claude accounts\n")
+	return b.String()
 }

@@ -51,7 +51,11 @@ func retryBackoffs() []time.Duration {
 			return out
 		}
 	}
-	return []time.Duration{25 * time.Second, 65 * time.Second}
+	// Measured 2026-12-22: retries at +25/+60/+90s after a
+	// burst 429 were all still limited, and each extra attempt
+	// appears to extend the penalty. One retry after a full
+	// quiet window, not a hammering series.
+	return []time.Duration{120 * time.Second}
 }
 
 // retryAfterSeconds parses a Retry-After header value (seconds or
@@ -117,7 +121,8 @@ func formatLimitWindows(ws []transport.LimitWindow) string {
 
 func (s *Server) recordAttempt(account, model, mode, session string,
 	prompt string, turns, convTurns int, start time.Time,
-	firstTokenMs int64, runErr error, windows []transport.LimitWindow) {
+	firstTokenMs int64, runErr error, windows []transport.LimitWindow,
+	effectiveChars int) {
 	outcome, status := "success", 200
 	retryAfter := int64(-1)
 	if runErr != nil {
@@ -130,7 +135,11 @@ func (s *Server) recordAttempt(account, model, mode, session string,
 		}
 	}
 	if s.Pacer != nil {
-		s.Pacer.ObserveSized(paceKey(account, model), outcome, len([]rune(prompt)))
+		size := effectiveChars
+		if size < len([]rune(prompt)) {
+			size = len([]rune(prompt))
+		}
+		s.Pacer.ObserveSized(paceKey(account, model), outcome, size)
 	}
 	if s.Telemetry == nil {
 		return

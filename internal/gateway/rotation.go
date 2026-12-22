@@ -206,8 +206,7 @@ func buildRotationPromptHead(head string, prior, delta []Turn, semantic string) 
 		b.WriteString("[Recent turns follow verbatim.]\n")
 		b.WriteString(renderTurns(tail))
 		b.WriteString(renderTurns(delta))
-		b.WriteString("Assistant:")
-		return b.String()
+		return dedupeReminders(b.String(), nil) + "Assistant:"
 	}
 	state := stateBlock(prior)
 	toolNames := map[string]string{}
@@ -252,8 +251,7 @@ func buildRotationPromptHead(head string, prior, delta []Turn, semantic string) 
 	}
 	b.WriteString(renderTurns(tail))
 	b.WriteString(renderTurns(delta))
-	b.WriteString("Assistant:")
-	return b.String()
+	return dedupeReminders(b.String(), nil) + "Assistant:"
 }
 
 // setOutcomeHeaders reports usage and rotation without leaking any

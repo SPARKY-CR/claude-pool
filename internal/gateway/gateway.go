@@ -42,6 +42,9 @@ type CoreRequest struct {
 	// ProjectUUID creates a fresh conversation inside this
 	// Claude Project (header inherited, not resent).
 	ProjectUUID string
+	// ParentUUID is the last assistant message uuid in the
+	// reused conversation (browser parent_message_uuid).
+	ParentUUID string
 }
 
 type Result struct {
@@ -49,6 +52,7 @@ type Result struct {
 	Thinking     string
 	Calls        []ToolCall              // validated tool calls, protocol already stripped
 	ConvID       string                  // web conversation used (empty for official API)
+	ParentUUID   string                  // assistant message uuid of this reply, next parent
 	MessageLimit []transport.LimitWindow // stream message_limit windows
 }
 
@@ -427,7 +431,16 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 	case hadStored:
 		outcomeKind = "fork"
 	}
+	toolsChars := 0
+	for _, t := range slimTools(req.Tools) {
+		toolsChars += runeLen(t.Name) + runeLen(t.Description) + len(t.Schema)
+	}
+	historyChars := runeLen(renderTurns(req.Turns))
 	s.logEvent(info, "session",
+		"system_chars", runeLen(req.System),
+		"tools_count", len(req.Tools),
+		"tools_slim_chars", toolsChars,
+		"history_chars", historyChars,
 		"outcome", outcomeKind,
 		"match_reason", match.reason,
 		"matched_turns", match.matched,
@@ -695,8 +708,10 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 		// header. Failure falls back to the full-header prompt.
 		projectUUID := ""
 		headless := false
+		headerChars := 0
 		if s.projectMode() && !aux && (strings.TrimSpace(req.System) != "" || len(req.Tools) > 0) {
 			header, headerHash := projectHeader(req.System, req.Tools)
+			headerChars = runeLen(header)
 			uuid, seeded, perr := s.ensureProject(ctx, account, header, headerHash)
 			if perr != nil || uuid == "" {
 				s.logEvent(info, "project_fallback",
@@ -705,7 +720,13 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 					"error_code", errorCode(perr))
 			} else {
 				projectUUID = uuid
-				headless = convID == ""
+				// Header lives in project knowledge; resending
+				// it into a reused/recap chat duplicated ~19k
+				// chars per account switch (measured 2026-12-22:
+				// recap prompts of 29852-30133 chars). A reused
+				// chat already holds the header from creation
+				// or inherits it from the project.
+				headless = true
 				s.logEvent(info, "project",
 					"account", account, "mode", mode,
 					"seeded", seeded, "headless", headless,
@@ -726,9 +747,18 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 		case "delta":
 			prompt = injectRetrieval(buildDeltaPrompt(req.Tools, req.ToolChoice,
 				toolsHash(req.Tools) != sess.ToolsHash, delta), retrievalBlock)
+			// Reminders the web conversation already holds are
+			// not resent in the delta.
+			known := reminderHashes(req.System)
+			for _, t := range prior {
+				for h := range reminderHashes(t.Text) {
+					known[h] = true
+				}
+			}
+			prompt = dedupeReminders(prompt, known)
 			if match.reason == "system_changed" && strings.TrimSpace(req.System) != "" {
 				prompt = "[System instructions updated. Use these from now on.]\n" +
-					strings.TrimSpace(req.System) + "\n\n" + prompt
+					slimSystem(req.System) + "\n\n" + prompt
 			}
 		case "recap":
 			if headless {
@@ -753,6 +783,11 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 			convTurns = len(sess.TurnHashes)
 		}
 		backoffs := retryBackoffs()
+		inlineCreated := convID == ""
+		effectiveChars := runeLen(prompt) + headerChars
+		if mode == "delta" {
+			effectiveChars += historyChars
+		}
 		var res Result
 		var runErr error
 		streamed := false
@@ -769,11 +804,17 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 			attemptStart := time.Now()
 			streamed = false
 			sendProject := ""
+			parentUUID := ""
 			if convID == "" {
 				sendProject = projectUUID
+			} else if sess != nil {
+				parentUUID = sess.Parents[account]
+				if parentUUID == "" && account == sess.Account {
+					parentUUID = sess.ParentUUID
+				}
 			}
 			res, runErr = s.Runner.Run(ctx, account,
-				CoreRequest{Prompt: prompt, Model: webModel, Effort: req.Effort, ConversationID: convID, ProjectUUID: sendProject},
+				CoreRequest{Prompt: prompt, Model: webModel, Effort: req.Effort, ConversationID: convID, ProjectUUID: sendProject, ParentUUID: parentUUID},
 				func(t string) {
 					if !streamed {
 						info.firstTokenMs = time.Since(completeStart).Milliseconds()
@@ -785,9 +826,13 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 				})
 			attemptMs := time.Since(attemptStart).Milliseconds()
 			info.upstreamMs += attemptMs
+			// Effective context the server processes: prompt
+			// plus project-knowledge header plus history the
+			// chat already holds. A 54-char delta in a 26k
+			// context burst-limits like a 26k prompt.
 			s.recordAttempt(account, webModel, mode, info.session,
 				prompt, len(req.Turns), convTurns, attemptStart,
-				info.firstTokenMs, runErr, res.MessageLimit)
+				info.firstTokenMs, runErr, res.MessageLimit, effectiveChars)
 			if len(res.MessageLimit) > 0 {
 				s.logEvent(info, "message_limit",
 					"account", account, "model", webModel,
@@ -805,6 +850,7 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 				"upstream_status", upstreamStatus(runErr),
 				"error_code", errorCode(runErr),
 				"error_msg", errMsg,
+				"prompt_chars", runeLen(prompt),
 				"duration_ms", attemptMs,
 				"first_token_ms", info.firstTokenMs,
 				"attempt", attempt,
@@ -814,7 +860,8 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 			if runErr == nil || streamed || retry >= len(backoffs) ||
 				!errors.As(runErr, &te) || te.Status != 429 ||
 				!shortRateLimit(te) ||
-				len(tried) < len(transport.ListAccounts()) && pool.Pick(tried) != "" {
+				(effectiveChars < 10000 &&
+					len(tried) < len(transport.ListAccounts()) && pool.Pick(tried) != "") {
 				break
 			}
 			wait := backoffs[retry]
@@ -828,21 +875,24 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 				"wait_sec", int(wait.Seconds()),
 				"retry_after", te.RetryAfter,
 			)
-			// Measured live (Claude Code, 2026-12-22): a short 429 on
-			// the second (tool-result delta) message stayed limited
-			// >90s inside the same conversation on both accounts,
-			// while a fresh conversation answered in seconds. So a
-			// short-429 retry always mints a fresh conversation with
-			// the full prompt instead of hammering the stuck chat.
-			// (Also covers inline-created chats that may not exist.)
-			convID = ""
-			if headless {
-				prompt = buildPromptWithHead(choiceLine(req.ToolChoice), req.Turns, maxPromptChars)
-			} else {
-				prompt = fullPrompt
+			// Retry shape: an inline-created chat whose first
+			// send failed may not exist server-side, so mint a
+			// fresh one (headless inside the project). An
+			// existing conversation is retried as-is with the
+			// same delta and parent, like a browser resend:
+			// minting a fresh chat with the full history only
+			// adds another large prompt to a burst window that
+			// is already limited (measured 2026-12-22).
+			if inlineCreated {
+				convID = ""
+				if headless || projectUUID != "" {
+					prompt = buildPromptWithHead(choiceLine(req.ToolChoice), req.Turns, maxPromptChars)
+				} else {
+					prompt = fullPrompt
+				}
+				convKind = "create"
+				convReason = "short_429_fresh_retry"
 			}
-			convKind = "create"
-			convReason = "short_429_fresh_retry"
 			timer := time.NewTimer(wait)
 			select {
 			case <-ctx.Done():
@@ -977,9 +1027,13 @@ func (s *Server) validateAndRepair(ctx context.Context, req gwRequest, account, 
 		Model:          webModel,
 		Effort:         req.Effort,
 		ConversationID: res.ConvID,
+		ParentUUID:     res.ParentUUID,
 	}, nil)
+	if err == nil && repaired.ParentUUID != "" {
+		res.ParentUUID = repaired.ParentUUID
+	}
 	s.recordAttempt(account, webModel, "repair", "-", repairPrompt(problem, res.Text, req.Tools),
-		len(req.Turns), 0, repairStart, -1, err, repaired.MessageLimit)
+		len(req.Turns), 0, repairStart, -1, err, repaired.MessageLimit, 0)
 	s.logEvent(reqLogInfoFrom(ctx), "upstream",
 		"account", account,
 		"mode", "repair",

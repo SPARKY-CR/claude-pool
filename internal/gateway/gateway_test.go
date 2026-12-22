@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -24,6 +25,7 @@ type fakeRunner struct {
 	prompt       string
 	prompts      []string
 	convs        []string // ConversationID seen per call
+	parents      []string // ParentUUID seen per call
 	models       []string // Model seen per call
 	catalog      map[string][]transport.ModelInfo
 	catalogErr   error
@@ -38,6 +40,7 @@ func (f *fakeRunner) Run(ctx context.Context, account string, req CoreRequest, o
 	f.prompt = req.Prompt
 	f.prompts = append(f.prompts, req.Prompt)
 	f.convs = append(f.convs, req.ConversationID)
+	f.parents = append(f.parents, req.ParentUUID)
 	f.models = append(f.models, req.Model)
 	conv := req.ConversationID
 	if conv == "" {
@@ -60,7 +63,8 @@ func (f *fakeRunner) Run(ctx context.Context, account string, req CoreRequest, o
 	if onText != nil {
 		onText(reply)
 	}
-	return Result{Text: reply, Thinking: "thinking text", ConvID: conv}, nil
+	return Result{Text: reply, Thinking: "thinking text", ConvID: conv,
+		ParentUUID: "parent-" + account + "-" + strconv.Itoa(len(f.calls))}, nil
 }
 
 func (f *fakeRunner) Models(ctx context.Context, account string) ([]transport.ModelInfo, error) {

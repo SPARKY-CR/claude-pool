@@ -181,10 +181,54 @@ func compressTurns(turns []Turn, budget int) string {
 	return b.String()
 }
 
+// dedupeReminders drops exact-duplicate <system-reminder>
+// blocks after their first occurrence. Agents re-inject the
+// same reminder into system text and later turns; the model
+// only needs it once per prompt (or once per conversation,
+// when knownHashes from earlier turns are supplied). Hashes
+// only: reminder content is never stored.
+func dedupeReminders(text string, knownHashes map[string]bool) string {
+	seen := map[string]bool{}
+	for h := range knownHashes {
+		seen[h] = true
+	}
+	return reminderRe.ReplaceAllStringFunc(text, func(block string) string {
+		h := hashOf(strings.Join(strings.Fields(block), " "))
+		if seen[h] {
+			return ""
+		}
+		seen[h] = true
+		return block
+	})
+}
+
+// reminderHashes collects hashes of reminder blocks in texts,
+// for delta dedupe against what the web conversation already
+// holds.
+func reminderHashes(texts ...string) map[string]bool {
+	out := map[string]bool{}
+	for _, t := range texts {
+		for _, block := range reminderRe.FindAllString(t, -1) {
+			out[hashOf(strings.Join(strings.Fields(block), " "))] = true
+		}
+	}
+	return out
+}
+
+var blankLinesRe = regexp.MustCompile(`\n{3,}`)
+
+// slimSystem dedupes reminder blocks and collapses blank-line
+// runs in system text. Wording is otherwise verbatim: system
+// instructions are the agent's contract, not ours to rewrite.
+func slimSystem(system string) string {
+	return blankLinesRe.ReplaceAllString(
+		strings.TrimSpace(dedupeReminders(system, nil)), "\n\n")
+}
+
 func promptHead(system string, tools []Tool, toolChoice string) string {
 	var head strings.Builder
 	if strings.TrimSpace(system) != "" {
-		head.WriteString("System instructions:\n" + strings.TrimSpace(system) + "\n\n")
+		head.WriteString("System instructions:\n" + slimSystem(system) + "\n\n")
 	}
 	if len(tools) > 0 {
 		head.WriteString(toolProtocol(slimTools(tools), toolChoice))
@@ -207,7 +251,7 @@ func buildPromptCap(system string, tools []Tool, toolChoice string, turns []Turn
 // ("" in project mode: the header lives in project knowledge).
 func buildPromptWithHead(head string, turns []Turn, capChars int) string {
 	budget := capChars - runeLen(head) - len("Assistant:")
-	return head + compressTurns(turns, budget) + "Assistant:"
+	return dedupeReminders(head+compressTurns(turns, budget), nil) + "Assistant:"
 }
 
 // buildRecapPrompt is sent once to a new account after a switch: head
@@ -224,8 +268,7 @@ func buildRecapPromptHead(head string, prior, delta []Turn) string {
 	budget := maxRecapChars - runeLen(head) - runeLen(renderTurns(delta)) - len("Assistant:")
 	b.WriteString(compressTurns(prior, budget))
 	b.WriteString(renderTurns(delta))
-	b.WriteString("Assistant:")
-	return b.String()
+	return dedupeReminders(b.String(), nil) + "Assistant:"
 }
 
 // buildDeltaPrompt sends only the new turns into an existing web
@@ -241,8 +284,7 @@ func buildDeltaPrompt(tools []Tool, toolChoice string, toolsChanged bool, delta 
 		b.WriteString(choiceLine(toolChoice))
 	}
 	b.WriteString(renderTurns(delta))
-	b.WriteString("Assistant:")
-	return b.String()
+	return dedupeReminders(b.String(), nil) + "Assistant:"
 }
 
 func choiceLine(choice string) string {

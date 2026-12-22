@@ -32,6 +32,15 @@ type orderedField struct {
 	val any
 }
 
+// orderedObject marshals as a JSON object in field order, so
+// nested objects (turn_message_uuids, create_conversation_params)
+// keep browser field order instead of Go map key sorting.
+type orderedObject []orderedField
+
+func (o orderedObject) MarshalJSON() ([]byte, error) {
+	return marshalOrdered(o), nil
+}
+
 func marshalOrdered(fields []orderedField) []byte {
 	var buf bytes.Buffer
 	buf.WriteByte('{')
@@ -73,11 +82,19 @@ func completionPayload(prompt string, opts SendOptions, newConv bool) []byte {
 	if model != "" {
 		fields = append(fields, orderedField{"model", model})
 	}
+	humanUUID, assistantUUID := opts.HumanUUID, opts.AssistantUUID
+	if humanUUID == "" {
+		humanUUID = UUID()
+	}
+	if assistantUUID == "" {
+		assistantUUID = UUID()
+	}
 	fields = append(fields,
 		orderedField{"effort", effort},
 		orderedField{"thinking_mode", thinking},
-		orderedField{"turn_message_uuids", map[string]any{
-			"human_message_uuid": UUID(), "assistant_message_uuid": UUID(),
+		orderedField{"turn_message_uuids", orderedObject{
+			{"human_message_uuid", humanUUID},
+			{"assistant_message_uuid", assistantUUID},
 		}},
 		orderedField{"attachments", []any{}},
 		orderedField{"files", []any{}},
@@ -87,15 +104,20 @@ func completionPayload(prompt string, opts SendOptions, newConv bool) []byte {
 	)
 	if newConv {
 		paprika := thinking
-		params := map[string]any{
-			"name": "", "model": model,
-			"include_conversation_preferences": true,
-			"paprika_mode":                     paprika, "compass_mode": nil,
-			"tool_search_mode": "auto", "is_temporary": false,
-			"enabled_imagine": true,
+		params := orderedObject{{"name", ""}}
+		if model != "" {
+			params = append(params, orderedField{"model", model})
 		}
+		params = append(params,
+			orderedField{"include_conversation_preferences", true},
+			orderedField{"paprika_mode", paprika},
+			orderedField{"compass_mode", nil},
+			orderedField{"tool_search_mode", "auto"},
+			orderedField{"is_temporary", false},
+			orderedField{"enabled_imagine", true},
+		)
 		if opts.ProjectUUID != "" {
-			params["project_uuid"] = opts.ProjectUUID
+			params = append(params, orderedField{"project_uuid", opts.ProjectUUID})
 		}
 		fields = append(fields, orderedField{"create_conversation_params", params})
 	}
@@ -251,6 +273,27 @@ func ParseMessageLimit(data map[string]any) []LimitWindow {
 		}
 	}
 	return out
+}
+
+// MessageUUID extracts the assistant message uuid from a
+// stream event when the server sends one (message_start /
+// message_delta shapes vary). "" when absent: the caller then
+// falls back to the client-generated turn assistant uuid,
+// which is what the browser itself uses as the next parent.
+func (e Event) MessageUUID() string {
+	for _, key := range []string{"assistant_message_uuid", "message_uuid"} {
+		if s, ok := e.Data[key].(string); ok && s != "" {
+			return s
+		}
+	}
+	if msg, ok := e.Data["message"].(map[string]any); ok {
+		for _, key := range []string{"uuid", "id"} {
+			if s, ok := msg[key].(string); ok && s != "" {
+				return s
+			}
+		}
+	}
+	return ""
 }
 
 func (e Event) MessageLimit() []LimitWindow {

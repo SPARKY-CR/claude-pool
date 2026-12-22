@@ -194,7 +194,7 @@ func TestPacerDefaultsLowAndRelaxesFast(t *testing.T) {
 func TestPacerRetry429DoesNotExplodeSpacing(t *testing.T) {
 	now := time.Unix(1700000000, 0)
 	p := &Pacer{Initial: 3 * time.Second, Min: time.Second, Max: 120 * time.Second, Enabled: true,
-		Now: func() time.Time { return now },
+		Now:   func() time.Time { return now },
 		Sleep: func(ctx context.Context, d time.Duration) error { now = now.Add(d); return nil }}
 	p.Observe("a|sonnet", "success")
 	now = now.Add(2 * time.Second)
@@ -209,5 +209,28 @@ func TestPacerRetry429DoesNotExplodeSpacing(t *testing.T) {
 	now = now.Add(2 * time.Minute)
 	if w, _ := p.Wait(context.Background(), "a|sonnet"); w != 0 {
 		t.Fatalf("stale spacing wait %v", w)
+	}
+}
+
+func TestPacerLargeContextFloorPersists(t *testing.T) {
+	p := &Pacer{Initial: 3 * time.Second, Min: time.Second,
+		Max: 120 * time.Second, Enabled: true}
+	p.ObserveSized("a|sonnet", "success", 30000)
+	if got := p.Spacing("a|sonnet"); got != 90*time.Second {
+		t.Fatalf("spacing after large success = %v, want 90s", got)
+	}
+	// Successes must not relax below the floor (the +44s third
+	// send burst-limited live when spacing decayed to 42s).
+	for i := 0; i < 3; i++ {
+		p.ObserveSized("a|sonnet", "success", 30000)
+	}
+	if got := p.Spacing("a|sonnet"); got != 90*time.Second {
+		t.Fatalf("spacing decayed below floor: %v", got)
+	}
+	// A small-context success clears the floor.
+	p.ObserveSized("a|sonnet", "success", 100)
+	p.Observe("a|sonnet", "success")
+	if got := p.Spacing("a|sonnet"); got >= 90*time.Second {
+		t.Fatalf("floor not cleared by small context: %v", got)
 	}
 }

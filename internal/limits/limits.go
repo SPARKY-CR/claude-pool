@@ -363,6 +363,7 @@ type Pacer struct {
 	success map[string]time.Time // last successful send per bucket
 	limited map[string]time.Time // last 429 observation (dedupe retries)
 	spacing map[string]time.Duration
+	floor   map[string]time.Duration // learned minimum spacing (large-context buckets)
 	streak  map[string]int
 }
 
@@ -423,6 +424,7 @@ func (p *Pacer) initLocked() {
 		p.success = map[string]time.Time{}
 		p.limited = map[string]time.Time{}
 		p.spacing = map[string]time.Duration{}
+		p.floor = map[string]time.Duration{}
 		p.streak = map[string]int{}
 	}
 	if p.Initial <= 0 {
@@ -513,20 +515,42 @@ func (p *Pacer) MarkSent(account string) {
 	_ = account
 }
 
-// ObserveSized is Observe plus prompt-size learning: a large
-// agent prompt (Claude Code header ~19k chars) earns a minute of
-// spacing before the next send on that bucket, measured live
-// 2026-12-22 where the immediate second send always 429ed.
+// ObserveSized is Observe plus context-size learning: a large
+// effective context (Claude Code header + history, even when
+// the delta prompt itself is 67 chars) earns a minute of
+// spacing before the next send on that bucket. Measured live
+// 2026-12-22: second send at +7s 429, at +63s success, third
+// at +44s 429 again. The 60s is a floor, not a one-off:
+// success relaxation must not decay below it while the bucket
+// keeps serving large contexts, or every third tool round
+// burst-limits. A small-context success clears the floor.
 func (p *Pacer) ObserveSized(account, outcome string, promptChars int) {
 	p.Observe(account, outcome)
-	if p == nil || !p.Enabled || outcome != "success" || promptChars < 10000 {
+	if p == nil || !p.Enabled || outcome != "success" {
 		return
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.initLocked()
-	if p.spacing[account] < 60*time.Second {
-		p.spacing[account] = 60 * time.Second
+	if promptChars < 10000 {
+		delete(p.floor, account)
+		return
+	}
+	// Floor scales with effective context: 60s proved too
+	// short at ~26k chars (delta at +63s still 429,
+	// 2026-12-22), so larger contexts space wider.
+	floor := 60 * time.Second
+	if promptChars >= 25000 {
+		floor = 90 * time.Second
+	}
+	if promptChars >= 40000 {
+		floor = 120 * time.Second
+	}
+	if p.floor[account] < floor {
+		p.floor[account] = floor
+	}
+	if p.spacing[account] < p.floor[account] {
+		p.spacing[account] = p.floor[account]
 	}
 }
 
@@ -582,6 +606,9 @@ func (p *Pacer) Observe(account, outcome string) {
 		next := time.Duration(float64(cur) * 0.7)
 		if next < p.Min {
 			next = p.Min
+		}
+		if next < p.floor[account] {
+			next = p.floor[account]
 		}
 		p.spacing[account] = next
 	}

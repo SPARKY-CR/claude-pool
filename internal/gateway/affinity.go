@@ -36,7 +36,13 @@ type gwSession struct {
 	// Convs remembers this session's web conversation per pooled
 	// account, so switching back to an account reuses its chat
 	// instead of creating a new one every rotation.
-	Convs      map[string]string `json:"convs,omitempty"`
+	Convs map[string]string `json:"convs,omitempty"`
+	// Parents remembers the last assistant message uuid per
+	// account conversation, sent as parent_message_uuid on
+	// follow-ups exactly like the browser does. Missing it
+	// made every delta a parentless branch off the root.
+	Parents    map[string]string `json:"parents,omitempty"`
+	ParentUUID string            `json:"parent_uuid,omitempty"`
 	SystemHash string            `json:"system_hash"`
 	ToolsHash  string            `json:"tools_hash"`
 	TurnHashes []string          `json:"turn_hashes"`
@@ -126,9 +132,13 @@ func turnHashes(turns []Turn) []string {
 	return out
 }
 
+// toolsHash hashes the slimmed, name-sorted tool list the
+// model actually sees, so an agent reordering tools or
+// tweaking a long description does not trigger a full
+// tool-list resend in the next delta.
 func toolsHash(tools []Tool) string {
 	var b strings.Builder
-	for _, t := range tools {
+	for _, t := range slimTools(tools) {
 		b.WriteString(t.Name + "|" + t.Description + "|" + string(t.Schema) + ";")
 	}
 	return hashOf(b.String())
@@ -352,20 +362,32 @@ func (s *Server) storeSessionLocked(req gwRequest, account, convID string, res R
 		retrievedIDs = retrievedIDs[len(retrievedIDs)-32:]
 	}
 	convs := map[string]string{}
+	parents := map[string]string{}
 	if prev := s.sessions[key]; prev != nil {
 		for a, c := range prev.Convs {
 			convs[a] = c
 		}
+		for a, p := range prev.Parents {
+			parents[a] = p
+		}
 		if prev.Account != "" && prev.ConvID != "" {
 			convs[prev.Account] = prev.ConvID
+			if prev.ParentUUID != "" && parents[prev.Account] == "" {
+				parents[prev.Account] = prev.ParentUUID
+			}
 		}
 	}
 	convs[account] = convID
+	if res.ParentUUID != "" {
+		parents[account] = res.ParentUUID
+	}
 	s.sessions[key] = &gwSession{
 		Key:             key,
 		Account:         account,
 		ConvID:          convID,
 		Convs:           convs,
+		Parents:         parents,
+		ParentUUID:      res.ParentUUID,
 		SystemHash:      systemHash(req.System),
 		ToolsHash:       toolsHash(req.Tools),
 		TurnHashes:      turnHashes(turns),
@@ -430,6 +452,10 @@ func (s *Server) forgetConv(account, conv string) {
 	for _, sess := range s.sessions {
 		if sess.Convs[account] == conv {
 			delete(sess.Convs, account)
+			delete(sess.Parents, account)
+			if sess.Account == account {
+				sess.ParentUUID = ""
+			}
 		}
 	}
 	s.saveSessionsLocked()

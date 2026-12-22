@@ -40,10 +40,20 @@ func (rr *realRunner) Run(ctx context.Context, account string, req CoreRequest, 
 		conv = transport.UUID()
 		newConv = true
 	}
-	res := Result{ConvID: conv}
+	assistantUUID := transport.UUID()
+	parent := ""
+	if !newConv {
+		parent = req.ParentUUID
+	}
+	res := Result{ConvID: conv, ParentUUID: assistantUUID}
 	err = client.Stream(ctx, org, conv, req.Prompt,
-		transport.SendOptions{Model: req.Model, Effort: req.Effort, NewConversation: newConv, ProjectUUID: req.ProjectUUID},
+		transport.SendOptions{Model: req.Model, Effort: req.Effort, Parent: parent,
+			HumanUUID: transport.UUID(), AssistantUUID: assistantUUID,
+			NewConversation: newConv, ProjectUUID: req.ProjectUUID},
 		func(ev transport.Event) {
+			if u := ev.MessageUUID(); u != "" {
+				res.ParentUUID = u
+			}
 			if t := ev.TextDelta(); t != "" {
 				res.Text += t
 				if onText != nil {

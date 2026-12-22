@@ -806,6 +806,10 @@ func ScanSSE(r io.Reader, fn func(Event)) error {
 
 type SendOptions struct {
 	Model, Effort, Parent string
+	// HumanUUID/AssistantUUID are the client-generated turn
+	// message uuids (browser shape). AssistantUUID becomes
+	// the next follow-up's parent_message_uuid.
+	HumanUUID, AssistantUUID string
 	// NewConversation adds create_conversation_params (inline
 	// creation, browser shape for a first message).
 	NewConversation bool
@@ -817,7 +821,12 @@ type SendOptions struct {
 func (c *Client) Stream(ctx context.Context, org, conv, prompt string, opts SendOptions, fn func(Event)) error {
 	payload := completionPayload(prompt, opts, opts.NewConversation)
 	sha, build := c.clientBuild(ctx)
+	referer := BaseURL + "/new"
+	if !opts.NewConversation && conv != "" {
+		referer = BaseURL + "/chat/" + conv
+	}
 	extra := map[string]string{
+		"Referer":                       referer,
 		"Anthropic-Client-Sha":          sha,
 		"Anthropic-Client-Build":        build,
 		"Anthropic-Client-Platform":     "web_claude_ai",

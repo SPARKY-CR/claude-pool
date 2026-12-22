@@ -154,22 +154,52 @@ func (s *Server) projectMode() bool {
 	return true
 }
 
-// slimTools shortens tool definitions for seeding: first
-// sentence of each description (capped), schema examples,
-// defaults, titles and long descriptions dropped. Names,
-// parameter types, required fields and enums stay, so calls
-// still validate against the original schemas client-side.
+// slimTools shortens tool definitions for seeding and for every
+// prompt header: tools are sorted by name (stable header hash
+// even when the agent reorders its list), duplicate names keep
+// the first definition, descriptions keep only the first
+// sentence (capped), and schemas keep only structural keys.
+// Names, parameter names/types, required fields and enums stay,
+// so calls still validate against the original schemas
+// client-side. Measured on Claude Code (2026-12-22): 12 tools,
+// 18258 description + 12726 schema chars raw.
 func slimTools(tools []Tool) []Tool {
-	out := make([]Tool, len(tools))
-	for i, t := range tools {
-		desc := strings.TrimSpace(t.Description)
-		if idx := strings.Index(desc, ". "); idx > 0 && idx < 160 {
+	sorted := append([]Tool(nil), tools...)
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
+	out := make([]Tool, 0, len(sorted))
+	seen := map[string]bool{}
+	for _, t := range sorted {
+		if seen[t.Name] {
+			continue
+		}
+		seen[t.Name] = true
+		desc := strings.Join(strings.Fields(t.Description), " ")
+		if idx := strings.Index(desc, ". "); idx > 0 && idx < 140 {
 			desc = desc[:idx+1]
 		}
-		desc = truncateRunes(desc, 160)
-		out[i] = Tool{Name: t.Name, Description: desc, Schema: slimSchema(t.Schema)}
+		desc = truncateRunes(desc, 140)
+		out = append(out, Tool{Name: t.Name, Description: desc, Schema: slimSchema(t.Schema)})
 	}
 	return out
+}
+
+// schemaKeepKeys are the JSON-schema keys the model needs to
+// form a valid call. Everything else (descriptions beyond a
+// short top-level property hint, examples, defaults, titles,
+// vendor extensions) is dropped: it cost thousands of chars
+// per header and the gateway validates against the original
+// schema anyway.
+var schemaKeepKeys = map[string]bool{
+	"type": true, "properties": true, "required": true,
+	"enum": true, "const": true, "items": true,
+	"prefixItems": true, "anyOf": true, "oneOf": true,
+	"allOf": true, "not": true, "additionalProperties": true,
+	"$defs": true, "definitions": true, "$ref": true,
+	"format": true, "pattern": true,
+	"minimum": true, "maximum": true,
+	"exclusiveMinimum": true, "exclusiveMaximum": true,
+	"minLength": true, "maxLength": true,
+	"minItems": true, "maxItems": true, "minProperties": true,
 }
 
 func slimSchema(raw json.RawMessage) json.RawMessage {
@@ -180,44 +210,76 @@ func slimSchema(raw json.RawMessage) json.RawMessage {
 	if json.Unmarshal(raw, &v) != nil {
 		return raw
 	}
-	b, err := json.Marshal(slimValue(v))
+	b, err := json.Marshal(slimValue(v, 0))
 	if err != nil {
 		return raw
 	}
 	return b
 }
 
-func slimValue(v any) any {
+// slimValue keeps only schemaKeepKeys. A short description
+// survives only on top-level properties (depth 1), where the
+// parameter's meaning often lives nowhere else; nested
+// descriptions are dropped. Required lists are deduplicated
+// in their original order; enum values pass through verbatim.
+func slimValue(v any, depth int) any {
 	switch x := v.(type) {
 	case map[string]any:
 		out := map[string]any{}
 		for k, val := range x {
-			switch k {
-			case "examples", "example", "default", "title", "$schema", "$id":
-				continue
-			case "description":
-				if s, ok := val.(string); ok {
-					out[k] = truncateRunes(s, 80)
-					continue
+			if k == "description" {
+				if depth == 1 {
+					if s, ok := val.(string); ok {
+						out[k] = truncateRunes(strings.Join(strings.Fields(s), " "), 48)
+					}
 				}
+				continue
 			}
-			if k == "properties" {
+			if !schemaKeepKeys[k] {
+				continue
+			}
+			switch k {
+			case "properties", "$defs", "definitions":
 				if props, ok := val.(map[string]any); ok {
 					kept := map[string]any{}
 					for name, schema := range props {
-						kept[name] = slimValue(schema)
+						kept[name] = slimValue(schema, depth+1)
 					}
 					out[k] = kept
 					continue
 				}
+			case "required":
+				if arr, ok := val.([]any); ok {
+					seen := map[string]bool{}
+					kept := []any{}
+					for _, e := range arr {
+						if s, ok := e.(string); ok {
+							if seen[s] {
+								continue
+							}
+							seen[s] = true
+						}
+						kept = append(kept, e)
+					}
+					out[k] = kept
+					continue
+				}
+			case "enum", "const":
+				out[k] = val
+				continue
+			case "additionalProperties":
+				if _, isBool := val.(bool); isBool {
+					out[k] = val
+					continue
+				}
 			}
-			out[k] = slimValue(val)
+			out[k] = slimValue(val, depth+1)
 		}
 		return out
 	case []any:
 		out := make([]any, len(x))
 		for i, e := range x {
-			out[i] = slimValue(e)
+			out[i] = slimValue(e, depth+1)
 		}
 		return out
 	}

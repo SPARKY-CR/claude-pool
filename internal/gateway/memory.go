@@ -138,9 +138,10 @@ func (s *Server) semanticSummary(ctx context.Context, sess *gwSession, webModel 
 		Prompt:         summaryPrompt(),
 		Model:          webModel,
 		ConversationID: sess.ConvID,
+		ParentUUID:     sess.ParentUUID,
 	}, nil)
 	s.recordAttempt(sess.Account, webModel, "semantic_summary", "-",
-		summaryPrompt(), 0, len(sess.TurnHashes), start, -1, err, res.MessageLimit)
+		summaryPrompt(), 0, len(sess.TurnHashes), start, -1, err, res.MessageLimit, 0)
 	s.logEvent(reqLogInfoFrom(ctx), "upstream",
 		"account", sess.Account,
 		"mode", "semantic_summary",

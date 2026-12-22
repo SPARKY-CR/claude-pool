@@ -111,3 +111,33 @@ func TestStreamGzipAndClientHeaders(t *testing.T) {
 		t.Fatalf("message_limit not parsed: %+v", limits)
 	}
 }
+
+func TestCompletionPayloadNestedOrderAndEmptyModel(t *testing.T) {
+	body := string(completionPayload("hi", SendOptions{
+		Parent: "p1", HumanUUID: "h1", AssistantUUID: "a1"}, true))
+	hi := strings.Index(body, `"human_message_uuid":"h1"`)
+	ai := strings.Index(body, `"assistant_message_uuid":"a1"`)
+	if hi < 0 || ai < 0 || hi > ai {
+		t.Fatalf("turn uuid order wrong: %s", body)
+	}
+	if strings.Contains(body, `"model":""`) || strings.Contains(body, `"model":`) {
+		t.Fatalf("empty model must be omitted: %s", body)
+	}
+	ni := strings.Index(body, `"name":""`)
+	pi := strings.Index(body, `"paprika_mode"`)
+	ti := strings.Index(body, `"tool_search_mode"`)
+	if !(ni >= 0 && ni < pi && pi < ti) {
+		t.Fatalf("create_conversation_params order wrong: %s", body)
+	}
+}
+
+func TestEventMessageUUID(t *testing.T) {
+	ev := Event{Type: "message_start", Data: map[string]any{
+		"message": map[string]any{"uuid": "m-1"}}}
+	if ev.MessageUUID() != "m-1" {
+		t.Fatalf("uuid = %q", ev.MessageUUID())
+	}
+	if (Event{Data: map[string]any{}}).MessageUUID() != "" {
+		t.Fatal("absent uuid must be empty")
+	}
+}

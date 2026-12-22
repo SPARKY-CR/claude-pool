@@ -828,14 +828,21 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 				"wait_sec", int(wait.Seconds()),
 				"retry_after", te.RetryAfter,
 			)
-			if convID == "" {
-				// The 429 may mean the inline-created chat never existed.
-				// Do not adopt res.ConvID: retrying it can 404 and bench a
-				// healthy account. Keep convID empty so the runner mints
-				// a fresh conversation for the retry.
-				convKind = "create"
-				convReason = "short_429_fresh_retry"
+			// Measured live (Claude Code, 2026-12-22): a short 429 on
+			// the second (tool-result delta) message stayed limited
+			// >90s inside the same conversation on both accounts,
+			// while a fresh conversation answered in seconds. So a
+			// short-429 retry always mints a fresh conversation with
+			// the full prompt instead of hammering the stuck chat.
+			// (Also covers inline-created chats that may not exist.)
+			convID = ""
+			if headless {
+				prompt = buildPromptWithHead(choiceLine(req.ToolChoice), req.Turns, maxPromptChars)
+			} else {
+				prompt = fullPrompt
 			}
+			convKind = "create"
+			convReason = "short_429_fresh_retry"
 			timer := time.NewTimer(wait)
 			select {
 			case <-ctx.Done():

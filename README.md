@@ -18,7 +18,10 @@ curl -fsSL https://raw.githubusercontent.com/SPARKY-CR/claude-pool/main/install.
 
 Detects your OS/architecture, downloads the latest release binary
 plus the sidecar, verifies the checksum, and installs to
-`~/.local/bin` (Termux: `$PREFIX/bin`). Then:
+`~/.local/bin` (Termux: `$PREFIX/bin`). To install into your own
+folder instead, set `INSTALL_DIR`, for example
+`INSTALL_DIR=$HOME/claude`; the installer then prints the exact run
+command for that folder. Then:
 
 ```sh
 claude setup    # add an account (sessionKey, hidden paste)

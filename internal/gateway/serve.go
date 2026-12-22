@@ -1,0 +1,119 @@
+package gateway
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"time"
+
+	"claude/internal/render"
+	"claude/internal/term"
+	"claude/internal/transport"
+)
+
+// Serve starts the local API gateway. It binds localhost by default
+// and always requires the local API key, so other apps or devices on
+// the network cannot spend the pooled accounts.
+func Serve(host, port, apiKey, proxy string) error {
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	if port == "" {
+		port = "8787"
+	}
+	created := false
+	if apiKey == "" {
+		var err error
+		apiKey, created, err = LoadOrCreateKey()
+		if err != nil {
+			return err
+		}
+	}
+	accounts := transport.ListAccounts()
+	if len(accounts) == 0 {
+		return fmt.Errorf("no accounts saved; run setup first")
+	}
+	addr := net.JoinHostPort(host, port)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	color := os.Getenv("NO_COLOR") == "" && term.IsTTY(os.Stdout)
+	p := render.Palette{}
+	if color {
+		p = render.Styles["warm"]
+	}
+	keyNote := "saved in ~/.claude_api_key"
+	if created {
+		keyNote = "new key, saved in ~/.claude_api_key"
+	}
+	gw := New(apiKey, proxy)
+	rows := [][2]string{
+		{"Address", "http://" + addr},
+		{"OpenAI API", "http://" + addr + "/v1"},
+		{"Anthropic API", "http://" + addr},
+		{"Accounts", fmt.Sprintf("%d in pool", len(accounts))},
+		{"API key", render.MaskSecret(apiKey) + " (" + keyNote + ")"},
+		{"Sessions", "affinity, delta, parallel sessions"},
+		{"Health", "http://" + addr + "/health (deep: sidecar + accounts)"},
+	}
+	if imp := gw.impersonateURL(); imp != "" {
+		rows = append(rows, [2]string{"Sidecar", imp + " (health-checked)"})
+	}
+	if d := gw.upstreamTimeout(); d > 0 {
+		rows = append(rows, [2]string{"Timeout", d.String() + " per completion"})
+	}
+	if lp := gw.logPath(); lp != "" {
+		rows = append(rows, [2]string{"Log", "claude logs (structured, rotated)"})
+	}
+	if officialFallbackEnabled() {
+		rows = append(rows, [2]string{"Fallback", "official API on (billed separately)"})
+	}
+	for _, l := range render.Banner("Claude pool API", "Your accounts, as a model for other agents.", p, color, render.Width()) {
+		fmt.Println(l)
+	}
+	for _, l := range render.Panel(rows, p, color, render.Width()) {
+		fmt.Println(l)
+	}
+	fmt.Println("  Listening. Ctrl+C to stop.")
+	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		fmt.Println("  Warning: bound beyond localhost. Anyone with the key can use your accounts.")
+	}
+	// Keep the model catalog fresh from Claude itself so a newly
+	// released model appears without a restart or code change.
+	// Each refresh is bounded so a hung upstream cannot pile up.
+	go func() {
+		refresh := func() {
+			per := gw.shortTimeout()
+			if per <= 0 {
+				per = defaultShortTimeout
+			}
+			ctx, cancel := context.WithTimeout(context.Background(),
+				per*time.Duration(len(accounts)+1))
+			defer cancel()
+			gw.catalog(ctx, true)
+		}
+		refresh()
+		ticker := time.NewTicker(modelsTTL())
+		defer ticker.Stop()
+		for range ticker.C {
+			refresh()
+		}
+	}()
+	gw.logEvent(nil, "startup",
+		"address", addr,
+		"accounts", len(accounts),
+		"sidecar", gw.impersonateURL(),
+		"log_file", gw.logPath(),
+	)
+	srv := &http.Server{
+		Handler:           gw.Handler(),
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+		// No WriteTimeout: streaming completions may run up to
+		// the upstream timeout.
+	}
+	return srv.Serve(ln)
+}

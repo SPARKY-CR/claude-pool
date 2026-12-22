@@ -1,0 +1,5 @@
+dist/
+claude-amd64
+claude-arm64
+*.zip
+.claude_*

@@ -1,0 +1,1050 @@
+// Package gateway exposes the pooled Claude accounts as a local
+// OpenAI/Anthropic-compatible API so other agents (Hermes, OpenCode,
+// ...) can use it as their model provider.
+//
+// Session affinity keeps each agent conversation in one Claude web
+// conversation on one pooled account, sending only new turns (delta)
+// per request instead of the full history. When that account is rate
+// limited, the next healthy account receives a compact recap once and
+// then delta again, so rotation stays invisible to the agent.
+package gateway
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"claude/internal/accounts"
+	"claude/internal/config"
+	"claude/internal/limits"
+	"claude/internal/transport"
+)
+
+// CoreRequest is one completion against one pooled account.
+// ConversationID reuses an existing web conversation when set.
+type CoreRequest struct {
+	Prompt         string
+	Model          string
+	Effort         string
+	ConversationID string
+	// ProjectUUID creates a fresh conversation inside this
+	// Claude Project (header inherited, not resent).
+	ProjectUUID string
+}
+
+type Result struct {
+	Text         string
+	Thinking     string
+	Calls        []ToolCall              // validated tool calls, protocol already stripped
+	ConvID       string                  // web conversation used (empty for official API)
+	MessageLimit []transport.LimitWindow // stream message_limit windows
+}
+
+// Runner executes a request on one account. onText receives streamed
+// text deltas. ResetTime returns the unix reset time for a limited
+// account, or 0 when unknown. Usage returns real quota windows when
+// the usage endpoint provides them.
+type Runner interface {
+	Run(ctx context.Context, account string, req CoreRequest, onText func(string)) (Result, error)
+	ResetTime(ctx context.Context, account string) int64
+	Usage(ctx context.Context, account string) ([]transport.UsageWindow, error)
+}
+
+// gwRequest is one agent request, normalized from either API shape.
+type gwRequest struct {
+	System     string
+	Tools      []Tool
+	ToolChoice string
+	Turns      []Turn
+	Model      string
+	// RequestedModel is what the client asked for before any
+	// defaulting, for honest logging ("" = client sent none).
+	RequestedModel string
+	Effort         string
+	SessionID      string // optional X-Session-Id header from the agent
+}
+
+// outcome is a completed request plus reporting details.
+type outcome struct {
+	Result     Result
+	Account    string                  // pooled account used, or "official"
+	PromptSent string                  // what was actually sent (for honest estimates)
+	Usage      []transport.UsageWindow // real quota windows, when known
+	Rotated    bool                    // long session rotated to fresh context
+}
+
+type Server struct {
+	APIKey string
+	Runner Runner
+	Pool   *accounts.Pool
+	Proxy  string
+
+	// Official API fallback (off by default; see official.go).
+	OfficialEnabled bool
+	OfficialKey     string
+	OfficialBase    string
+	OfficialHTTP    *http.Client
+	officialSet     bool
+
+	// RotationThreshold overrides the long-session rotation
+	// threshold in estimated tokens (0 = config/default, negative
+	// disables). See rotation.go.
+	RotationThreshold int
+
+	// Impersonate is the sidecar base URL for the deep health
+	// check ("" = resolve from env/config, "off" = no sidecar).
+	Impersonate string
+	// UpstreamTimeout bounds one completion (0 = env/config/
+	// default 10m, negative disables). ShortTimeout bounds usage/
+	// models/reset calls (default 30s). HealthTimeout bounds the
+	// sidecar probe (default 2s). See hardening.go.
+	UpstreamTimeout time.Duration
+	ShortTimeout    time.Duration
+	HealthTimeout   time.Duration
+	// Pacer spaces upstream sends per account adaptively and
+	// Telemetry records every attempt for self-measured
+	// rate-limit timing (see pacing.go). Nil disables each;
+	// New() enables both from env/config.
+	Pacer     *limits.Pacer
+	Telemetry *limits.Store
+
+	// LogWriter, when set, receives all structured log lines
+	// (tests/custom sinks). Otherwise lines go to the gateway
+	// log file (LogPath or ~/.claude_gateway.log, chmod 600,
+	// rotated at LogMaxBytes) and stdout. Never content/secrets.
+	LogWriter   io.Writer
+	LogPath     string
+	LogMaxBytes int64
+	sink        *logSink
+
+	// mu guards short bookkeeping sections only (session/memory
+	// maps, pool pick + mark-used). Completions themselves run
+	// concurrently across sessions; see lockSession.
+	mu             sync.Mutex
+	sessionLocksMu sync.Mutex
+	sessionLocks   map[string]*sessionLockEntry
+	modelsMu       sync.Mutex
+	modelsCache    *modelCatalog
+	modelsFetching chan struct{} // non-nil while a catalog fetch runs
+	logMu          sync.Mutex
+	sessions       map[string]*gwSession
+	memory         map[string]*memoryEntry // rotated-out history index (memory.go)
+	auxConvs       map[string]string       // account -> reused auxiliary conversation
+	orphanConvs    map[string]string       // account -> created-but-unused conversation
+	// ProjectMode overrides Claude Projects mode (nil = env/config,
+	// default on). projectCache maps account|headerHash -> project.
+	ProjectMode  *bool
+	projectCache map[string]projectCacheEntry
+}
+
+func New(apiKey, proxy string) *Server {
+	return &Server{
+		APIKey:          apiKey,
+		Runner:          &realRunner{proxy: proxy},
+		Pool:            &accounts.Pool{OrderCfg: config.Get("pool_order")},
+		Proxy:           proxy,
+		Impersonate:     transport.ResolveImpersonate(""),
+		OfficialEnabled: officialFallbackEnabled(),
+		officialSet:     true,
+		Pacer:           limits.NewPacer(),
+		Telemetry:       limits.NewStore(),
+	}
+}
+
+// KeyPath is where the generated local API key is stored.
+func KeyPath() string { return filepath.Join(config.Home(), ".claude_api_key") }
+
+// LoadOrCreateKey returns the stored local API key, generating and
+// saving one (chmod 600) on first use.
+func LoadOrCreateKey() (string, bool, error) {
+	if b, err := os.ReadFile(KeyPath()); err == nil {
+		if k := strings.TrimSpace(string(b)); k != "" {
+			return k, false, nil
+		}
+	}
+	buf := make([]byte, 24)
+	if _, err := rand.Read(buf); err != nil {
+		return "", false, err
+	}
+	key := "sk-local-" + hex.EncodeToString(buf)
+	if err := config.WritePrivate(KeyPath(), []byte(key+"\n")); err != nil {
+		return "", false, err
+	}
+	return key, true, nil
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/models", s.auth(s.handleModels))
+	mux.HandleFunc("/v1/chat/completions", s.auth(s.handleChat))
+	mux.HandleFunc("/v1/messages", s.auth(s.handleMessages))
+	mux.HandleFunc("/v1/usage", s.auth(s.handleUsage))
+	mux.HandleFunc("/v1/limits", s.auth(s.handleLimits))
+	mux.HandleFunc("/health", s.handleHealth)
+	return s.withRequestLog(mux)
+}
+
+func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if got == "" {
+			got = r.Header.Get("x-api-key")
+		}
+		if s.APIKey == "" || subtle.ConstantTimeCompare([]byte(got), []byte(s.APIKey)) != 1 {
+			writeAPIError(w, r, 401, "authentication_error", "Invalid or missing API key.")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func sessionHeader(r *http.Request) string {
+	for _, h := range []string{"X-Session-Id", "X-Claude-Session", "X-Conversation-Id"} {
+		if v := strings.TrimSpace(r.Header.Get(h)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func isAnthropic(r *http.Request) bool { return strings.HasSuffix(r.URL.Path, "/messages") }
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v)
+}
+
+// writeAPIError renders the error in the shape the caller expects.
+func writeAPIError(w http.ResponseWriter, r *http.Request, status int, typ, msg string) {
+	if isAnthropic(r) {
+		writeJSON(w, status, map[string]any{
+			"type":  "error",
+			"error": map[string]any{"type": typ, "message": msg},
+		})
+		return
+	}
+	code := typ
+	if status == 429 {
+		code = "rate_limit_exceeded"
+	}
+	writeJSON(w, status, map[string]any{
+		"error": map[string]any{"message": msg, "type": typ, "code": code},
+	})
+}
+
+// handleUsage reports real quota windows per pooled account (from the
+// usage endpoint), clearly separated from token estimates. Auth required.
+func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeAPIError(w, r, 405, "invalid_request_error", "Method not allowed.")
+		return
+	}
+	type accountUsage struct {
+		Account string `json:"account"`
+		Windows []any  `json:"windows,omitempty"`
+		Error   string `json:"error,omitempty"`
+	}
+	var out []accountUsage
+	for _, account := range transport.ListAccounts() {
+		entry := accountUsage{Account: account}
+		ctx, cancel := s.withShortTimeout(r.Context())
+		windows, err := s.Runner.Usage(ctx, account)
+		cancel()
+		if err != nil {
+			entry.Error = "usage unavailable"
+		}
+		for _, win := range windows {
+			entry.Windows = append(entry.Windows, map[string]any{
+				"name": win.Name, "percent_used": win.Percent, "resets_at": win.ResetsAt,
+			})
+		}
+		out = append(out, entry)
+	}
+	writeJSON(w, 200, map[string]any{
+		"accounts": out,
+		"note": "percent_used and resets_at are real values from the usage " +
+			"endpoint when present; token counts in completions are estimates.",
+	})
+}
+
+// usageHeader renders real quota windows for a response header.
+func usageHeader(out outcome) string {
+	if len(out.Usage) == 0 {
+		return ""
+	}
+	var parts []string
+	parts = append(parts, "account="+out.Account)
+	for _, win := range out.Usage {
+		part := fmt.Sprintf("%s=%.0f%%", win.Name, win.Percent)
+		if win.ResetsAt != "" {
+			part += "; resets_at=" + win.ResetsAt
+		}
+		parts = append(parts, part)
+	}
+	return strings.Join(parts, "; ")
+}
+
+// errAllLimited carries the earliest reset across the pool.
+type errAllLimited struct{ reset int64 }
+
+func (e *errAllLimited) Error() string {
+	if e.reset > 0 {
+		return fmt.Sprintf("All accounts are rate limited. Earliest reset at %s.",
+			time.Unix(e.reset, 0).Format("2006-01-02 15:04"))
+	}
+	return "All accounts are rate limited."
+}
+
+// complete runs one agent request against the pool with session
+// affinity: delta into the existing conversation when possible, recap
+// once on account switch, full compressed context otherwise. On 429
+// the account is marked limited until reset and the same request
+// retries on the next healthy account (each at most once). Auth/blocked
+// failures try the remaining accounts, then the official API fallback
+// when explicitly enabled. Retrying stops once text has streamed.
+//
+// Only this session is serialized (see lockSession); other sessions
+// complete concurrently. The whole completion is bounded by the
+// upstream timeout, and a client disconnect cancels the upstream
+// request through ctx. Auxiliary side calls (title/summary) reuse a
+// dedicated conversation and never touch session state. Every pool
+// decision, conversation creation/reuse reason, upstream attempt and
+// rate-limit decision is logged (see logging.go) without content.
+func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string)) (out outcome, err error) {
+	info := reqLogInfoFrom(ctx)
+	if info == nil {
+		info = &reqLogInfo{session: "-", account: "-", mode: "-", firstTokenMs: -1}
+	}
+	completeStart := time.Now()
+	info.session = sessionHashShort(sessionStoreKey(req))
+	info.modelRequested = req.RequestedModel
+	if info.modelRequested == "" {
+		info.modelRequested = req.Model
+	}
+	if info.modelRequested == "" {
+		info.modelRequested = "-"
+	}
+	queueStart := time.Now()
+	unlock, err := s.lockSession(ctx, sessionStoreKey(req))
+	if err != nil {
+		return outcome{}, err
+	}
+	defer unlock()
+	info.queueMs = time.Since(queueStart).Milliseconds()
+	if d := s.upstreamTimeout(); d > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, d)
+		defer cancel()
+	}
+	ctx = transport.WithRequestID(ctx, info.requestID)
+	defer func() {
+		info.account = out.Account
+		if info.account == "" {
+			info.account = "-"
+		}
+		info.rotated = out.Rotated
+		info.failed = err != nil
+	}()
+	pool := s.Pool
+	if pool == nil {
+		pool = &accounts.Pool{OrderCfg: config.Get("pool_order")}
+	}
+	if len(transport.ListAccounts()) == 0 {
+		if s.officialReady() {
+			s.logEvent(info, "pool_decision",
+				"account", "official", "reason", "no_accounts", "attempt", 1)
+			return s.officialOutcome(ctx, req, onText)
+		}
+		return outcome{}, errors.New("No accounts saved. Run setup first.")
+	}
+	webModel, modelEnabled := s.resolveWebModel(ctx, req.Model)
+	info.modelSent = webModel
+	if info.modelSent == "" {
+		info.modelSent = "default"
+	}
+	hashes := turnHashes(req.Turns)
+	// Short bookkeeping section: snapshot the stored session (the
+	// stored object is never mutated in place, and the copy keeps
+	// this completion stable while other sessions store theirs)
+	// and resolve retrieval. No network calls under s.mu.
+	s.mu.Lock()
+	var sess *gwSession
+	if found := s.findSessionLocked(req, hashes); found != nil {
+		cp := *found
+		if found.Convs != nil {
+			cp.Convs = make(map[string]string, len(found.Convs))
+			for a, c := range found.Convs {
+				cp.Convs[a] = c
+			}
+		}
+		sess = &cp
+	}
+	hadStored := s.sessions[sessionStoreKey(req)] != nil
+	var delta, prior []Turn
+	if sess != nil {
+		prior = req.Turns[:len(sess.TurnHashes)]
+		delta = req.Turns[len(sess.TurnHashes):]
+	}
+	rotate := s.shouldRotate(sess, prior, delta)
+	// Retrieval of rotated-out detail for a referencing message.
+	retrievalBlock, retrievedNow := "", []string(nil)
+	if sess != nil && !rotate {
+		retrievalBlock, retrievedNow = s.retrieveLocked(sess, delta)
+	}
+	s.mu.Unlock()
+
+	aux := sess == nil && isAuxiliary(req)
+	outcomeKind := "new"
+	switch {
+	case aux:
+		outcomeKind = "auxiliary"
+	case sess != nil && rotate:
+		outcomeKind = "rotation"
+	case sess != nil:
+		outcomeKind = "delta"
+	case hadStored:
+		outcomeKind = "fork"
+	}
+	s.logEvent(info, "session",
+		"outcome", outcomeKind,
+		"turns", len(req.Turns),
+		"delta_turns", len(delta),
+		"model_requested", info.modelRequested,
+		"model_sent", info.modelSent,
+	)
+
+	fullPrompt := buildPrompt(req.System, req.Tools, req.ToolChoice, req.Turns)
+	// One semantic-summary attempt in the old conversation before
+	// rotating; failure falls back to the deterministic summary.
+	// It is not a client turn and never reaches the client.
+	semantic := ""
+	if rotate {
+		semantic = s.semanticSummary(ctx, sess, webModel)
+	}
+
+	tried := map[string]bool{}
+	revalidated := map[string]bool{}
+	var authErr error
+	convGone := false // pinned conversation vanished; retry same account fresh
+	for {
+		if ctx.Err() != nil {
+			return outcome{}, ctx.Err()
+		}
+		// A guessed/stale limited mark on the affinity account is
+		// revalidated against usage before we abandon the session
+		// conversation for a recap elsewhere.
+		if sess != nil && !aux && !tried[sess.Account] && !revalidated[sess.Account] {
+			if mark := accounts.MarkOf(sess.Account); markRevalidatable(mark, time.Now().Unix()) {
+				revalidated[sess.Account] = true
+				if !s.revalidateLimited(ctx, info, sess.Account) {
+					mark = accounts.MarkOf(sess.Account)
+					s.logEvent(info, "rate_limit",
+						"kind", "affinity_limited_skip",
+						"account", sess.Account,
+						"reset_at", mark.Until,
+						"reset_source", mark.Source,
+					)
+				}
+			}
+		}
+		// Pick + mark-used in one short section so concurrent
+		// sessions spread over the pool instead of piling onto
+		// the same least-recently-used account.
+		s.mu.Lock()
+		s.loadSessionsLocked()
+		account, pickReason := "", "pool_lru"
+		if aux {
+			pickReason = "auxiliary"
+			// Prefer a healthy account that already has an
+			// auxiliary conversation to reuse.
+			for _, cand := range pool.Order() {
+				if !tried[cand] && s.auxConvs[cand] != "" &&
+					accounts.LimitedUntil(cand) <= time.Now().Unix() {
+					account = cand
+					break
+				}
+			}
+			if account == "" {
+				account = pool.Pick(tried)
+			}
+		} else if sess != nil && !tried[sess.Account] &&
+			accounts.LimitedUntil(sess.Account) <= time.Now().Unix() &&
+			(len(modelEnabled) == 0 || modelEnabled[sess.Account]) {
+			account, pickReason = sess.Account, "affinity"
+		} else if len(modelEnabled) > 0 {
+			// Prefer an account where Claude says this model is
+			// selectable; fall back to the whole pool after those.
+			restricted := map[string]bool{}
+			for a := range tried {
+				restricted[a] = true
+			}
+			for _, a := range pool.Order() {
+				if !modelEnabled[a] {
+					restricted[a] = true
+				}
+			}
+			account = pool.Pick(restricted)
+			pickReason = "model_enabled"
+			if account == "" {
+				account = pool.Pick(tried)
+				pickReason = "pool_lru"
+			}
+		} else {
+			account = pool.Pick(tried)
+		}
+		// Limited accounts being skipped, with reset + source, so
+		// a stale-mark skip is visible in the log.
+		var skipped []string
+		nowUnix := time.Now().Unix()
+		for _, cand := range pool.Order() {
+			if cand == account || tried[cand] {
+				continue
+			}
+			if mark := accounts.MarkOf(cand); mark.Until > nowUnix {
+				skipped = append(skipped,
+					fmt.Sprintf("%s:%d:%s", cand, mark.Until, mark.Source))
+			}
+		}
+		if account != "" {
+			accounts.MarkUsed(account)
+		}
+		s.mu.Unlock()
+		attempt := info.attempts + 1
+		skippedField := "-"
+		if len(skipped) > 0 {
+			skippedField = strings.Join(skipped, ",")
+		}
+		s.logEvent(info, "pool_decision",
+			"account", account,
+			"reason", pickReason,
+			"attempt", attempt,
+			"failover", attempt > 1,
+			"skipped_limited", skippedField,
+		)
+		if account == "" {
+			// Everything is limited or tried. Before answering
+			// 429, revalidate one stale/guessed mark; a cleared
+			// account gets picked on the next loop.
+			cleared := false
+			for _, cand := range pool.Order() {
+				if tried[cand] || revalidated[cand] {
+					continue
+				}
+				if mark := accounts.MarkOf(cand); markRevalidatable(mark, time.Now().Unix()) {
+					revalidated[cand] = true
+					if s.revalidateLimited(ctx, info, cand) {
+						cleared = true
+						break
+					}
+				}
+			}
+			if cleared {
+				continue
+			}
+			if authErr != nil {
+				if s.officialReady() {
+					s.logEvent(info, "pool_decision",
+						"account", "official", "reason", "auth_blocked",
+						"attempt", attempt)
+					return s.officialOutcome(ctx, req, onText)
+				}
+				return outcome{}, authErr
+			}
+			name, reset := pool.EarliestReset()
+			source := "-"
+			if name != "" {
+				source = accounts.MarkOf(name).Source
+			}
+			if reset <= time.Now().Unix() {
+				// Short burst limits are not marked; tell the
+				// agent to retry after the learned spacing
+				// instead of a guessed quota reset.
+				reset = time.Now().Unix() + 30
+				if s.Pacer != nil && len(pool.Order()) > 0 {
+					if sp := int64(s.Pacer.Spacing(paceKey(pool.Order()[0], webModel)).Seconds()); sp > 0 {
+						reset = time.Now().Unix() + sp
+					}
+				}
+				source = "measured_spacing"
+			}
+			s.logEvent(info, "rate_limit",
+				"kind", "all_limited",
+				"account", name,
+				"reset_at", reset,
+				"reset_source", source,
+			)
+			return outcome{}, &errAllLimited{reset: reset}
+		}
+		tried[account] = true
+		info.attempts = attempt
+		info.failover = attempt > 1
+
+		// Decide mode, conversation and the explicit reason a
+		// web conversation is created or reused.
+		mode, convID, convReason := "full", "", "new_session"
+		if hadStored {
+			convReason = "fork"
+		}
+		if attempt > 1 {
+			convReason = "failover_retry"
+		}
+		switch {
+		case aux:
+			mode = "auxiliary"
+			if !convGone {
+				convID = s.auxConv(account)
+			}
+			if convID != "" {
+				convReason = "aux_reuse"
+			} else if convGone {
+				convReason = "conv_gone"
+			} else {
+				convReason = "auxiliary"
+			}
+		case rotate && !convGone:
+			mode, convReason = "rotation", "rotation"
+		case sess != nil && account == sess.Account && !convGone:
+			mode, convID, convReason = "delta", sess.ConvID, "delta"
+		case sess != nil && account != sess.Account:
+			mode = "recap"
+			if known := sess.Convs[account]; known != "" && !convGone {
+				convID, convReason = known, "account_switch_reuse"
+			} else if convGone {
+				convReason = "conv_gone"
+			} else {
+				convReason = "account_switch"
+			}
+		case convGone:
+			convReason = "conv_gone"
+		}
+		usedOrphan := false
+		if convID == "" && !convGone {
+			if orphan := s.claimOrphan(account); orphan != "" {
+				convID, usedOrphan = orphan, true
+				convReason = "orphan_reuse"
+			}
+		}
+		convKind := "create"
+		if convID != "" {
+			convKind = "reuse"
+		}
+		s.logEvent(info, "conv_"+convKind,
+			"account", account,
+			"mode", mode,
+			"reason", convReason,
+			"turns", len(req.Turns),
+			"delta_turns", len(delta),
+			"attempt", attempt,
+		)
+
+		// Claude Projects mode: seed/refresh the slimmed header
+		// in this account's project once per header version; a
+		// fresh chat then inherits it and the prompt carries no
+		// header. Failure falls back to the full-header prompt.
+		projectUUID := ""
+		headless := false
+		if s.projectMode() && !aux && (strings.TrimSpace(req.System) != "" || len(req.Tools) > 0) {
+			header, headerHash := projectHeader(req.System, req.Tools)
+			uuid, seeded, perr := s.ensureProject(ctx, account, header, headerHash)
+			if perr != nil || uuid == "" {
+				s.logEvent(info, "project_fallback",
+					"account", account, "mode", mode,
+					"header_chars", runeLen(header),
+					"error_code", errorCode(perr))
+			} else {
+				projectUUID = uuid
+				headless = convID == ""
+				s.logEvent(info, "project",
+					"account", account, "mode", mode,
+					"seeded", seeded, "headless", headless,
+					"header_chars", runeLen(header),
+					"header_hash", headerHash[:8])
+			}
+		}
+
+		// Choose what to send on this account.
+		prompt := fullPrompt
+		switch mode {
+		case "rotation":
+			if headless {
+				prompt = buildRotationPromptHead(choiceLine(req.ToolChoice), prior, delta, semantic)
+			} else {
+				prompt = buildRotationPromptMemory(req.System, req.Tools, req.ToolChoice, prior, delta, semantic)
+			}
+		case "delta":
+			prompt = injectRetrieval(buildDeltaPrompt(req.Tools, req.ToolChoice,
+				toolsHash(req.Tools) != sess.ToolsHash, delta), retrievalBlock)
+		case "recap":
+			if headless {
+				prompt = injectRetrieval(buildRecapPromptHead(choiceLine(req.ToolChoice), prior, delta), retrievalBlock)
+			} else {
+				prompt = injectRetrieval(buildRecapPrompt(req.System, req.Tools, req.ToolChoice, prior, delta), retrievalBlock)
+			}
+		default:
+			if headless {
+				prompt = buildPromptWithHead(choiceLine(req.ToolChoice), req.Turns, maxPromptChars)
+			}
+		}
+
+		// Pace the send behind the account's learned spacing,
+		// then run it. A short (burst) 429 with no other healthy
+		// account to fail over to is retried here with backoff
+		// honoring Retry-After, instead of returning a 429 the
+		// agent would sleep minutes on. Every attempt is
+		// recorded for self-measured limit timing.
+		convTurns := 0
+		if sess != nil {
+			convTurns = len(sess.TurnHashes)
+		}
+		backoffs := retryBackoffs()
+		var res Result
+		var runErr error
+		streamed := false
+		for retry := 0; ; retry++ {
+			if err := s.paceWait(ctx, info, account, webModel); err != nil {
+				return outcome{}, err
+			}
+			attemptStart := time.Now()
+			streamed = false
+			sendProject := ""
+			if convID == "" {
+				sendProject = projectUUID
+			}
+			res, runErr = s.Runner.Run(ctx, account,
+				CoreRequest{Prompt: prompt, Model: webModel, Effort: req.Effort, ConversationID: convID, ProjectUUID: sendProject},
+				func(t string) {
+					if !streamed {
+						info.firstTokenMs = time.Since(completeStart).Milliseconds()
+					}
+					streamed = true
+					if onText != nil {
+						onText(t)
+					}
+				})
+			attemptMs := time.Since(attemptStart).Milliseconds()
+			info.upstreamMs += attemptMs
+			s.recordAttempt(account, webModel, mode, info.session,
+				prompt, len(req.Turns), convTurns, attemptStart,
+				info.firstTokenMs, runErr, res.MessageLimit)
+			if len(res.MessageLimit) > 0 {
+				s.logEvent(info, "message_limit",
+					"account", account, "model", webModel,
+					"windows", formatLimitWindows(res.MessageLimit))
+			}
+			errMsg := "-"
+			if runErr != nil {
+				errMsg = sanitizeLogMsg(runErr.Error())
+			}
+			s.logEvent(info, "upstream",
+				"account", account,
+				"mode", mode,
+				"conv", convKind,
+				"conv_reason", convReason,
+				"upstream_status", upstreamStatus(runErr),
+				"error_code", errorCode(runErr),
+				"error_msg", errMsg,
+				"duration_ms", attemptMs,
+				"first_token_ms", info.firstTokenMs,
+				"attempt", attempt,
+				"retry", retry,
+			)
+			var te *transport.Error
+			if runErr == nil || streamed || retry >= len(backoffs) ||
+				!errors.As(runErr, &te) || te.Status != 429 ||
+				!shortRateLimit(te) ||
+				len(tried) < len(transport.ListAccounts()) && pool.Pick(tried) != "" {
+				break
+			}
+			wait := backoffs[retry]
+			if ra := retryAfterSeconds(te.RetryAfter); ra > int64(wait.Seconds()) {
+				wait = time.Duration(ra) * time.Second
+			}
+			s.logEvent(info, "rate_limit",
+				"kind", "short_429_retry",
+				"account", account,
+				"retry", retry+1,
+				"wait_sec", int(wait.Seconds()),
+				"retry_after", te.RetryAfter,
+			)
+			if convID == "" && res.ConvID != "" {
+				convID = res.ConvID // reuse created conversation
+				convKind = "reuse"
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return outcome{}, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		if runErr != nil {
+			// A conversation created for this attempt whose send
+			// failed before any text is an orphan: remember it
+			// for reuse instead of leaving an empty chat behind
+			// on every failed attempt.
+			if !streamed && convID == "" && res.ConvID != "" {
+				s.recordOrphan(account, res.ConvID)
+				s.logEvent(info, "conv_orphan_saved",
+					"account", account,
+					"reason", errorCode(runErr),
+					"attempt", attempt,
+				)
+			}
+			var te *transport.Error
+			if errors.As(runErr, &te) && !streamed {
+				switch {
+				case te.Status == 429:
+					if shortRateLimit(te) {
+						// Burst limit: fail over without marking
+						// the account limited (Retry-After 0/short
+						// is not an exhausted quota).
+						s.logEvent(info, "rate_limit",
+							"kind", "short_429_failover",
+							"account", account,
+							"retry_after", te.RetryAfter,
+						)
+					} else {
+						s.markLimitedFromError(ctx, info, account, te)
+					}
+					continue
+				case te.Status == 404 && convID != "":
+					// Stored conversation is gone: forget it and
+					// retry the same account with a fresh one.
+					s.forgetConv(account, convID)
+					convGone = true
+					delete(tried, account)
+					continue
+				case te.Status == 0 || te.Status >= 500:
+					// Account-local failure (bad cookie file,
+					// proxy/sidecar down, upstream 5xx): try
+					// the next pool account instead of dying.
+					if authErr == nil {
+						authErr = runErr
+					}
+					continue
+				case te.Status == 401 || te.Status == 403:
+					if authErr == nil {
+						authErr = runErr
+					}
+					continue
+				}
+			}
+			return outcome{}, runErr
+		}
+
+		// Validate tool output; one repair retry in the same
+		// conversation when malformed. With tools the handlers buffer,
+		// so neither the protocol nor the repair reaches the client.
+		res = s.validateAndRepair(ctx, req, account, webModel, res)
+		if res.ConvID == "" {
+			res.ConvID = convID
+		}
+		estTokens := estimateTokens(prompt) + estimateTokens(res.Text)
+		rotations, turnsAtRotation := 0, 0
+		if sess != nil {
+			rotations, turnsAtRotation = sess.Rotations, sess.TurnsAtRotation
+			if mode == "delta" {
+				estTokens += sess.EstTokens // delta into existing conversation
+			}
+		}
+		retrievedIDs := []string(nil)
+		if sess != nil {
+			retrievedIDs = append(retrievedIDs, sess.RetrievedIDs...)
+		}
+		retrievedIDs = append(retrievedIDs, retrievedNow...)
+		// Short bookkeeping section: persist aux/orphan state,
+		// index rotated-out turns, store the session for delta.
+		s.mu.Lock()
+		s.loadSessionsLocked()
+		if usedOrphan {
+			delete(s.orphanConvs, account)
+		}
+		if aux {
+			if res.ConvID != "" {
+				s.auxConvs[account] = res.ConvID
+			}
+			s.saveSessionsLocked()
+		} else {
+			if rotate && !convGone {
+				rotations++
+				turnsAtRotation = len(req.Turns) + 1
+				// Index the rotated-out older turns for later retrieval.
+				older := prior
+				if len(prior) > recentTailTurns {
+					older = prior[:len(prior)-recentTailTurns]
+				}
+				s.indexRotatedLocked(sessionStoreKey(req), older)
+			}
+			if res.ConvID != "" {
+				s.storeSessionLocked(req, account, res.ConvID, res,
+					estTokens, rotations, turnsAtRotation, retrievedIDs)
+			} else {
+				s.saveSessionsLocked()
+			}
+		}
+		s.mu.Unlock()
+		info.mode = mode
+		out = outcome{Result: res, Account: account, PromptSent: prompt,
+			Rotated: rotate && !convGone && !aux}
+		uctx, cancel := s.withShortTimeout(ctx)
+		if windows, uerr := s.Runner.Usage(uctx, account); uerr == nil {
+			out.Usage = windows
+		}
+		cancel()
+		return out, nil
+	}
+}
+
+// validateAndRepair parses tool calls out of res.Text, validating them
+// against the offered tools. On a problem it asks the model once, in
+// the same conversation, to re-emit in the strict format; if that also
+// fails, protocol markers are stripped and no calls are returned.
+func (s *Server) validateAndRepair(ctx context.Context, req gwRequest, account, webModel string, res Result) Result {
+	clean, calls, problem := validateToolOutput(res.Text, req.Tools)
+	if problem == "" {
+		res.Text, res.Calls = clean, calls
+		return res
+	}
+	_ = s.paceWait(ctx, reqLogInfoFrom(ctx), account, webModel)
+	repairStart := time.Now()
+	repaired, err := s.Runner.Run(ctx, account, CoreRequest{
+		Prompt:         repairPrompt(problem, res.Text, req.Tools),
+		Model:          webModel,
+		Effort:         req.Effort,
+		ConversationID: res.ConvID,
+	}, nil)
+	s.recordAttempt(account, webModel, "repair", "-", repairPrompt(problem, res.Text, req.Tools),
+		len(req.Turns), 0, repairStart, -1, err, repaired.MessageLimit)
+	s.logEvent(reqLogInfoFrom(ctx), "upstream",
+		"account", account,
+		"mode", "repair",
+		"conv", "reuse",
+		"conv_reason", "tool_repair",
+		"upstream_status", upstreamStatus(err),
+		"error_code", errorCode(err),
+		"duration_ms", time.Since(repairStart).Milliseconds(),
+	)
+	if err == nil {
+		clean2, calls2, problem2 := validateToolOutput(repaired.Text, req.Tools)
+		if problem2 == "" {
+			res.Text, res.Calls = clean2, calls2
+			if repaired.Thinking != "" {
+				res.Thinking += repaired.Thinking
+			}
+			if repaired.ConvID != "" {
+				res.ConvID = repaired.ConvID
+			}
+			return res
+		}
+	}
+	// Repair failed: never leak the protocol to the client.
+	res.Text, res.Calls = stripToolProtocol(res.Text), nil
+	return res
+}
+
+func (s *Server) officialOutcome(ctx context.Context, req gwRequest, onText func(string)) (outcome, error) {
+	if info := reqLogInfoFrom(ctx); info != nil {
+		info.mode = "official"
+		info.attempts++
+		info.failover = info.attempts > 1
+	}
+	start := time.Now()
+	res, err := s.officialCall(ctx, req)
+	s.logEvent(reqLogInfoFrom(ctx), "upstream",
+		"account", "official",
+		"mode", "official",
+		"conv", "none",
+		"conv_reason", "official_fallback",
+		"upstream_status", upstreamStatus(err),
+		"error_code", errorCode(err),
+		"duration_ms", time.Since(start).Milliseconds(),
+	)
+	if err != nil {
+		return outcome{}, err
+	}
+	if onText != nil && res.Text != "" {
+		onText(res.Text)
+	}
+	return outcome{
+		Result:     res,
+		Account:    "official",
+		PromptSent: buildPrompt(req.System, req.Tools, req.ToolChoice, req.Turns),
+	}, nil
+}
+
+// fail writes err in the caller's error shape.
+func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, context.DeadlineExceeded) {
+		writeAPIError(w, r, 504, "api_error", friendlyErr(err))
+		return
+	}
+	if errors.Is(err, context.Canceled) {
+		writeAPIError(w, r, 499, "api_error", friendlyErr(err))
+		return
+	}
+	var limited *errAllLimited
+	if errors.As(err, &limited) {
+		if limited.reset > 0 {
+			w.Header().Set("Retry-After",
+				fmt.Sprint(max64(0, limited.reset-time.Now().Unix())))
+		}
+		writeAPIError(w, r, 429, "rate_limit_error", limited.Error())
+		return
+	}
+	var te *transport.Error
+	if errors.As(err, &te) {
+		status := te.Status
+		if status < 400 || status > 599 {
+			status = 502
+		}
+		typ := "api_error"
+		if status == 429 {
+			typ = "rate_limit_error"
+		}
+		writeAPIError(w, r, status, typ, te.Msg)
+		return
+	}
+	writeAPIError(w, r, 502, "api_error", err.Error())
+}
+
+func max64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// estimateTokens is a rough chars/4 estimate; the web endpoint does
+// not report exact usage, so numbers are approximate by design. Real
+// quota windows are reported separately (see /v1/usage and the
+// X-Claude-Pool-Usage response header).
+func estimateTokens(s string) int { return (len([]rune(s)) + 3) / 4 }
+
+// webModel is the model id sent to the Claude web endpoint. API model
+// ids from agents (e.g. claude-sonnet-4-5-20250929) are rejected there
+// with HTTP 400, while the CLI works by sending no model and using the
+// account default. So the gateway does the same, unless the user set an
+// explicit web_model in config. The requested model name is still echoed
+// back to the agent in responses.
+func webModel() string { return config.Get("web_model") }
+
+func effortFrom(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "low", "medium", "high", "xhigh", "max":
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+	return ""
+}

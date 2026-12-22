@@ -1,0 +1,261 @@
+package transport
+
+// Browser-shaped completion requests, matching what the claude.ai
+// web client itself sends (public capture reported by OmniRoute
+// PR #22391, 2026-12-07 free-account browser): same fields in the
+// same order, fresh completion_request_id per request, thinking
+// "auto" with medium effort by default, gzip body, client build
+// headers. Older-shaped requests were rate limited on the second
+// message while the browser was not.
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"claude/internal/config"
+)
+
+const clientCapabilities = "mfa_sms_v1, mfa_email_v1, plugin_reach_v2, saved_notice_line_v1, greeting_timed_line_v1, tawny_sandpiper_v1"
+
+// orderedField is one JSON object field, marshaled in slice order.
+type orderedField struct {
+	key string
+	val any
+}
+
+func marshalOrdered(fields []orderedField) []byte {
+	var buf bytes.Buffer
+	buf.WriteByte('{')
+	for i, f := range fields {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		k, _ := json.Marshal(f.key)
+		v, _ := json.Marshal(f.val)
+		buf.Write(k)
+		buf.WriteByte(':')
+		buf.Write(v)
+	}
+	buf.WriteByte('}')
+	return buf.Bytes()
+}
+
+// completionPayload builds the browser-ordered completion body.
+// newConv adds create_conversation_params (inline creation);
+// follow-ups carry parent_message_uuid instead when known.
+func completionPayload(prompt string, opts SendOptions, newConv bool) []byte {
+	effort := opts.Effort
+	thinking := any("auto")
+	if effort == "off" {
+		effort = "medium"
+		thinking = nil
+	} else if effort == "" {
+		effort = "medium"
+	}
+	model := opts.Model
+	fields := []orderedField{{"prompt", prompt}}
+	if opts.Parent != "" {
+		fields = append(fields, orderedField{"parent_message_uuid", opts.Parent})
+	}
+	fields = append(fields,
+		orderedField{"timezone", "Asia/Tehran"},
+		orderedField{"locale", "en-US"},
+	)
+	if model != "" {
+		fields = append(fields, orderedField{"model", model})
+	}
+	fields = append(fields,
+		orderedField{"effort", effort},
+		orderedField{"thinking_mode", thinking},
+		orderedField{"turn_message_uuids", map[string]any{
+			"human_message_uuid": UUID(), "assistant_message_uuid": UUID(),
+		}},
+		orderedField{"attachments", []any{}},
+		orderedField{"files", []any{}},
+		orderedField{"sync_sources", []any{}},
+		orderedField{"completion_request_id", UUID()},
+		orderedField{"rendering_mode", "messages"},
+	)
+	if newConv {
+		paprika := thinking
+		params := map[string]any{
+			"name": "", "model": model,
+			"include_conversation_preferences": true,
+			"paprika_mode":                     paprika, "compass_mode": nil,
+			"tool_search_mode": "auto", "is_temporary": false,
+			"enabled_imagine": true,
+		}
+		if opts.ProjectUUID != "" {
+			params["project_uuid"] = opts.ProjectUUID
+		}
+		fields = append(fields, orderedField{"create_conversation_params", params})
+	}
+	fields = append(fields, orderedField{"tools", []any{}})
+	return marshalOrdered(fields)
+}
+
+func gzipBytes(b []byte) []byte {
+	var buf bytes.Buffer
+	w := gzip.NewWriter(&buf)
+	w.Write(b)
+	w.Close()
+	return buf.Bytes()
+}
+
+// ---- client build stamp (anthropic-client-sha / -build) ----
+
+var (
+	buildMu     sync.Mutex
+	buildSHA    = "unknown"
+	buildStamp  = "unknown"
+	buildExpiry time.Time
+)
+
+var (
+	gitHashRe = regexp.MustCompile(`data-git-hash="([^"]+)"`)
+	buildTsRe = regexp.MustCompile(`data-build-timestamp="([^"]+)"`)
+)
+
+// parseBuildStamp extracts the stamp from the page <html> attrs.
+func parseBuildStamp(html string) (sha, build string) {
+	sha, build = "unknown", "unknown"
+	if m := gitHashRe.FindStringSubmatch(html); m != nil {
+		sha = m[1]
+	}
+	if m := buildTsRe.FindStringSubmatch(html); m != nil {
+		build = m[1]
+	}
+	return
+}
+
+// clientBuild returns the cached stamp, refreshing from /new at
+// most every 30 minutes (5 on failure). Best effort: any failure
+// keeps "unknown", the web client's own fallback.
+func (c *Client) clientBuild(ctx context.Context) (string, string) {
+	buildMu.Lock()
+	if time.Now().Before(buildExpiry) {
+		sha, b := buildSHA, buildStamp
+		buildMu.Unlock()
+		return sha, b
+	}
+	buildMu.Unlock()
+	sha, stamp := "unknown", "unknown"
+	ok := false
+	if c.Base == BaseURL {
+		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		resp, err := c.do(rctx, "GET", "/new", "text/html", nil)
+		if err == nil {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			resp.Body.Close()
+			sha, stamp = parseBuildStamp(string(body))
+			ok = sha != "unknown"
+		}
+		cancel()
+	}
+	buildMu.Lock()
+	buildSHA, buildStamp = sha, stamp
+	if ok {
+		buildExpiry = time.Now().Add(30 * time.Minute)
+	} else {
+		buildExpiry = time.Now().Add(5 * time.Minute)
+	}
+	buildMu.Unlock()
+	return sha, stamp
+}
+
+// deviceID is a stable per-install id, like the browser's.
+func deviceID() string {
+	path := filepath.Join(config.Home(), ".claude_device_id")
+	if b, err := os.ReadFile(path); err == nil {
+		if id := strings.TrimSpace(string(b)); id != "" {
+			return id
+		}
+	}
+	id := UUID()
+	_ = config.WritePrivate(path, []byte(id+"\n"))
+	return id
+}
+
+// ---- message_limit event ----
+
+// LimitWindow is one rate-limit window from the stream's
+// message_limit event (the only place a free account's windows
+// and reset times appear; /usage returns nulls there).
+type LimitWindow struct {
+	Name        string  `json:"name"`
+	Utilization float64 `json:"utilization"` // fraction 0..1 as sent
+	ResetsAt    int64   `json:"resets_at"`   // unix seconds, 0 unknown
+}
+
+// ParseMessageLimit extracts windows from a message_limit event.
+// Shape: {type:"message_limit", message_limit:{windows:{
+// "5h":{utilization,resets_at}, "7d":{...}, ...}}}. Tolerant of
+// extra windows (per-model buckets) and string timestamps.
+func ParseMessageLimit(data map[string]any) []LimitWindow {
+	ml, _ := data["message_limit"].(map[string]any)
+	if ml == nil {
+		ml = data
+	}
+	windows, _ := ml["windows"].(map[string]any)
+	if windows == nil {
+		return nil
+	}
+	var out []LimitWindow
+	for name, v := range windows {
+		m, ok := v.(map[string]any)
+		if !ok {
+			continue
+		}
+		w := LimitWindow{Name: name}
+		if u, ok := m["utilization"].(float64); ok {
+			w.Utilization = u
+		}
+		switch r := m["resets_at"].(type) {
+		case float64:
+			w.ResetsAt = int64(r)
+			if w.ResetsAt > 1e12 { // milliseconds
+				w.ResetsAt /= 1000
+			}
+		case string:
+			if t, err := time.Parse(time.RFC3339, r); err == nil {
+				w.ResetsAt = t.Unix()
+			}
+		}
+		out = append(out, w)
+	}
+	// stable order: 5h, 7d, rest alphabetical
+	rank := func(n string) int {
+		switch n {
+		case "5h":
+			return 0
+		case "7d":
+			return 1
+		}
+		return 2
+	}
+	for i := 0; i < len(out); i++ {
+		for j := i + 1; j < len(out); j++ {
+			if rank(out[j].Name) < rank(out[i].Name) ||
+				(rank(out[j].Name) == rank(out[i].Name) && out[j].Name < out[i].Name) {
+				out[i], out[j] = out[j], out[i]
+			}
+		}
+	}
+	return out
+}
+
+func (e Event) MessageLimit() []LimitWindow {
+	if e.Type != "message_limit" {
+		return nil
+	}
+	return ParseMessageLimit(e.Data)
+}

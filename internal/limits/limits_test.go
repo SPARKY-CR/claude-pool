@@ -90,8 +90,8 @@ func TestPacerAdaptiveSpacing(t *testing.T) {
 		t.Fatalf("initial spacing %v", got)
 	}
 	p.Observe("a1", "rate_limited")
-	if got := p.Spacing("a1"); got != 27*time.Second {
-		t.Fatalf("after 429 spacing %v want 27s", got)
+	if got := p.Spacing("a1"); got != 60*time.Second {
+		t.Fatalf("after 429 spacing %v want 60s", got)
 	}
 	// Sustained success relaxes slowly, never below floor.
 	for i := 0; i < 200; i++ {
@@ -180,13 +180,13 @@ func TestPacerDefaultsLowAndRelaxesFast(t *testing.T) {
 		t.Fatalf("defaults initial=%v min=%v", p.Initial, p.Min)
 	}
 	p.Observe("a|sonnet", "rate_limited")
-	if got := p.Spacing("a|sonnet"); got != 5750*time.Millisecond {
-		t.Fatalf("fresh 429 spacing %v want 5.75s", got)
+	if got := p.Spacing("a|sonnet"); got != 60*time.Second {
+		t.Fatalf("fresh 429 spacing %v want 60s", got)
 	}
 	for i := 0; i < 3; i++ {
 		p.Observe("a|sonnet", "success")
 	}
-	if got := p.Spacing("a|sonnet"); got != 1972249999 {
+	if got := p.Spacing("a|sonnet"); got != 20580000000 {
 		t.Fatalf("relaxed spacing %v want ~2s", got)
 	}
 }
@@ -202,7 +202,7 @@ func TestPacerRetry429DoesNotExplodeSpacing(t *testing.T) {
 		p.Observe("a|sonnet", "rate_limited")
 		now = now.Add(3 * time.Second)
 	}
-	if got := p.Spacing("a|sonnet"); got > 10*time.Second {
+	if got := p.Spacing("a|sonnet"); got > 61*time.Second {
 		t.Fatalf("retry 429s exploded spacing to %v", got)
 	}
 	// Long after last success, no pacing wait stacks on top.

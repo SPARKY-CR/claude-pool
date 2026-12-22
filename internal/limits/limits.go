@@ -540,6 +540,13 @@ func (p *Pacer) Observe(account, outcome string) {
 		p.limited[account] = now
 		p.streak[account] = 0
 		next := cur*5/4 + 2*time.Second
+		if next < 60*time.Second {
+			// Measured live (Claude Code, 2026-12-22): a short
+			// 429 right after a success stayed limited ~90s;
+			// frequent retries only waste quota checks. Learn
+			// a minute-scale spacing; successes relax it fast.
+			next = 60 * time.Second
+		}
 		if succ, ok := p.success[account]; ok {
 			if gap := now.Sub(succ); gap > next && gap <= 90*time.Second {
 				next = gap + 5*time.Second

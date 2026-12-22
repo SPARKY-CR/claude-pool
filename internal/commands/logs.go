@@ -30,10 +30,11 @@ func Logs(tail int, follow bool) error {
 	lines, err := readLastLines(path, tail)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return fmt.Errorf("no gateway log yet at %s (start: claude serve)", path)
+			return fmt.Errorf("no gateway log yet at %s; start the gateway first: %s serve", path, SelfCmd())
 		}
 		return err
 	}
+	fmt.Fprintf(os.Stderr, "Gateway log: %s (last %d lines%s)\n", path, len(lines), map[bool]string{true: ", following - Ctrl+C stops", false: ""}[follow])
 	for _, line := range lines {
 		fmt.Println(line)
 	}

@@ -33,7 +33,7 @@ func Serve(host, port, apiKey, proxy string) error {
 	}
 	accounts := transport.ListAccounts()
 	if len(accounts) == 0 {
-		return fmt.Errorf("no accounts saved; run setup first")
+		return fmt.Errorf("no accounts saved; run setup first: %s setup", os.Args[0])
 	}
 	addr := net.JoinHostPort(host, port)
 	ln, err := net.Listen("tcp", addr)
@@ -58,7 +58,7 @@ func Serve(host, port, apiKey, proxy string) error {
 		{"API key", render.MaskSecret(apiKey) + " (" + keyNote + ")"},
 		{"Sessions", "affinity, delta, parallel sessions"},
 		{"Health", "http://" + addr + "/health (deep: sidecar + account health)"},
-		{"Accounts", "GET /v1/accounts (auth) or: claude accounts"},
+		{"Check", "GET /v1/accounts (auth)"},
 	}
 	if imp := gw.impersonateURL(); imp != "" {
 		rows = append(rows, [2]string{"Sidecar", imp + " (health-checked)"})
@@ -67,7 +67,7 @@ func Serve(host, port, apiKey, proxy string) error {
 		rows = append(rows, [2]string{"Timeout", d.String() + " per completion"})
 	}
 	if lp := gw.logPath(); lp != "" {
-		rows = append(rows, [2]string{"Log", "claude logs (structured, rotated)"})
+		rows = append(rows, [2]string{"Log", os.Args[0] + " logs (structured, rotated)"})
 	}
 	if officialFallbackEnabled() {
 		rows = append(rows, [2]string{"Fallback", "official API on (billed separately)"})
@@ -78,7 +78,7 @@ func Serve(host, port, apiKey, proxy string) error {
 	for _, l := range render.Panel(rows, p, color, render.Width()) {
 		fmt.Println(l)
 	}
-	fmt.Println("  Listening. Ctrl+C to stop.")
+	fmt.Println("  Listening. Ctrl+C to stop. Point your agent at the OpenAI API above.")
 	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
 		fmt.Println("  Warning: bound beyond localhost. Anyone with the key can use your accounts.")
 	}

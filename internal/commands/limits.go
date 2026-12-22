@@ -54,11 +54,12 @@ func Limits() error {
 	}
 	records := store.Load()
 	report := limits.BuildReport(records, nil)
-	fmt.Println("Rate limits, self-measured from gateway attempts.")
-	fmt.Println("Claude exposes no reset times on this account; confidence grows with samples.")
+	fmt.Println("Rate limits")
+	fmt.Println("-----------")
+	fmt.Println("Exact windows come from Claude itself (message_limit); spacing is self-measured.")
 	printProjectHealth()
 	if report.Overall.Samples == 0 {
-		fmt.Println("\nNo attempts recorded yet. Use the gateway (claude serve) and check again.")
+		fmt.Println("\nNo attempts recorded yet. Next: " + SelfCmd() + " serve, send one message, then " + SelfCmd() + " limits")
 		return nil
 	}
 	names := make([]string, 0, len(report.Accounts))

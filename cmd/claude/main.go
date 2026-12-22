@@ -70,7 +70,7 @@ func main() {
 			fmt.Println("claude-pool", version)
 			return
 		case "--help", "-h":
-			fmt.Print(commands.HelpText)
+			fmt.Print(commands.Help())
 			return
 		default:
 			if strings.HasPrefix(args[i], "--account=") {
@@ -97,30 +97,41 @@ func main() {
 		// the sidecar from the environment.
 		os.Setenv("CLAUDE_IMPERSONATE_URL", impersonate)
 	}
+	if len(rest) > 0 && rest[0] == "update" {
+		if err := commands.Update(version, rest[1:]); err != nil {
+			fmt.Fprintln(os.Stderr, commands.PlainError(err))
+			os.Exit(1)
+		}
+		return
+	}
+	if len(rest) > 0 && (rest[0] == "help" || rest[0] == "--help") {
+		fmt.Print(commands.Help())
+		return
+	}
 	if len(rest) > 0 && rest[0] == "backup" {
 		if err := commands.Backup(rest[1:]); err != nil {
-			fmt.Fprintln(os.Stderr, "Error:", err)
+			fmt.Fprintln(os.Stderr, commands.PlainError(err))
 			os.Exit(1)
 		}
 		return
 	}
 	if len(rest) > 0 && rest[0] == "restore" {
 		if err := commands.Restore(rest[1:], proxy); err != nil {
-			fmt.Fprintln(os.Stderr, "Error:", err)
+			fmt.Fprintln(os.Stderr, commands.PlainError(err))
 			os.Exit(1)
 		}
 		return
 	}
 	if len(rest) > 0 && (rest[0] == "accounts" || rest[0] == "health") {
 		if err := commands.AccountsHealth(rest[1:], account, proxy); err != nil {
-			fmt.Fprintln(os.Stderr, "Error:", err)
+			fmt.Fprintln(os.Stderr, commands.PlainError(err))
 			os.Exit(1)
 		}
 		return
 	}
 	if len(rest) > 0 && rest[0] == "limits" {
 		if err := commands.Limits(); err != nil {
-			fmt.Fprintln(os.Stderr, "Error:", err)
+			fmt.Fprintln(os.Stderr, commands.PlainError(err))
 			os.Exit(1)
 		}
 		return
@@ -138,26 +149,26 @@ func main() {
 			case strings.HasPrefix(args[i], "--tail="):
 				tail, _ = strconv.Atoi(strings.TrimPrefix(args[i], "--tail="))
 			default:
-				fmt.Fprintln(os.Stderr, "usage: claude logs [--tail N] [--follow]")
+				fmt.Fprintf(os.Stderr, "usage: %s logs [--tail N] [--follow]\nNext: %s --help\n", os.Args[0], os.Args[0])
 				os.Exit(2)
 			}
 		}
 		if err := commands.Logs(tail, follow); err != nil {
-			fmt.Fprintln(os.Stderr, "Error:", err)
+			fmt.Fprintln(os.Stderr, commands.PlainError(err))
 			os.Exit(1)
 		}
 		return
 	}
 	if serve {
 		if err := gateway.Serve(host, port, apiKey, proxy); err != nil {
-			fmt.Fprintln(os.Stderr, "Error:", err)
+			fmt.Fprintln(os.Stderr, commands.PlainError(err))
 			os.Exit(1)
 		}
 		return
 	}
 	if setup {
 		if err := commands.Setup(account, proxy); err != nil {
-			fmt.Fprintln(os.Stderr, "Error:", err)
+			fmt.Fprintln(os.Stderr, commands.PlainError(err))
 			os.Exit(1)
 		}
 		return

@@ -10,6 +10,7 @@ import (
 
 	"claude/internal/health"
 	"claude/internal/limits"
+	"claude/internal/render"
 	"claude/internal/transport"
 )
 
@@ -59,6 +60,7 @@ func AccountsHealth(args []string, account, proxy string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
+	fmt.Fprintf(os.Stderr, "Checking %d account(s), read-only (no chat quota)...\n", len(names))
 	results := health.CheckAll(ctx, health.RealProbe(proxy), names, 30*time.Second, records)
 	if jsonOut {
 		enc := json.NewEncoder(os.Stdout)
@@ -69,24 +71,41 @@ func AccountsHealth(args []string, account, proxy string) error {
 			"note":     "read-only check (organizations + bootstrap); no chat quota spent",
 		})
 	}
-	fmt.Println("Account health (read-only check, no chat quota spent):")
-	fmt.Printf("%-14s %-11s %-24s %-28s %-17s %s\n",
-		"ACCOUNT", "STATUS", "DEFAULT MODEL", "LIMIT WINDOWS", "LAST SUCCESS", "LAST FAILURE")
-	for _, r := range results {
+	if render.Width() < 100 {
+		fmt.Println("Account health (read-only, no chat quota spent)")
+		fmt.Println("-----------------------------------------------")
+		for _, r := range results {
+			fmt.Printf("%s  %s\n", r.Account, r.Status)
+			fmt.Printf("  model   %s\n", orDash(r.DefaultModel))
+			fmt.Printf("  limits  %s\n", windowsText(r.Windows))
+			fmt.Printf("  success %s   failure %s\n", timeText(r.LastSuccess), timeText(r.LastFailure))
+			if r.Reason != "" && r.Status != "ok" {
+				fmt.Printf("  reason  %s\n", r.Reason)
+			}
+		}
+	} else {
+		fmt.Println("Account health (read-only check, no chat quota spent):")
 		fmt.Printf("%-14s %-11s %-24s %-28s %-17s %s\n",
-			trunc(r.Account, 14), r.Status, orDash(trunc(r.DefaultModel, 24)),
-			trunc(windowsText(r.Windows), 28), timeText(r.LastSuccess), timeText(r.LastFailure))
-		if r.Reason != "" && r.Status != "ok" {
-			fmt.Printf("%-14s %s\n", "", r.Reason)
+			"ACCOUNT", "STATUS", "DEFAULT MODEL", "LIMIT WINDOWS", "LAST SUCCESS", "LAST FAILURE")
+		for _, r := range results {
+			fmt.Printf("%-14s %-11s %-24s %-28s %-17s %s\n",
+				trunc(r.Account, 14), r.Status, orDash(trunc(r.DefaultModel, 24)),
+				trunc(windowsText(r.Windows), 28), timeText(r.LastSuccess), timeText(r.LastFailure))
+			if r.Reason != "" && r.Status != "ok" {
+				fmt.Printf("%-14s %s\n", "", r.Reason)
+			}
 		}
 	}
 	summary := health.Summary(results)
 	fmt.Printf("\nSummary: ok %d, invalid %d, limited %d, cloudflare %d, network %d\n",
 		summary["ok"], summary["invalid"], summary["limited"],
 		summary["cloudflare"], summary["network"])
+	if summary["cloudflare"] > 0 {
+		fmt.Println("Cloudflare-blocked: retry with --proxy socks5h://host:port or --impersonate http://127.0.0.1:8790")
+	}
 	if summary["invalid"] > 0 {
 		fmt.Println("Invalid accounts are skipped by the pool until a check finds them valid again.")
-		fmt.Println("Fix one with: claude setup --account <name>")
+		fmt.Println("Fix one with: " + SelfCmd() + " setup --account <name>")
 	}
 	return nil
 }

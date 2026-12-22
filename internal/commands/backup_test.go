@@ -76,3 +76,26 @@ func TestHelpRestoreStdin(t *testing.T) {
 		}
 	}
 }
+
+func TestPlainErrorNextStep(t *testing.T) {
+	out := PlainError(errString("no accounts saved; run setup first"))
+	if !strings.Contains(out, "Next:") || !strings.Contains(out, "setup") {
+		t.Fatalf("missing next step: %s", out)
+	}
+}
+
+type errString string
+
+func (e errString) Error() string { return string(e) }
+
+func TestNewerVersion(t *testing.T) {
+	if !newerVersion("v1.1.0", "v1.0.0") || newerVersion("v1.0.0", "v1.0.0") || !newerVersion("v1.0.0", "dev") {
+		t.Fatal("version compare wrong")
+	}
+}
+
+func TestPlainReasonCloudflare(t *testing.T) {
+	if plainReason(errString("403 cloudflare challenge")) != "Cloudflare blocked this connection" {
+		t.Fatal("plain reason wrong")
+	}
+}

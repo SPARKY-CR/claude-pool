@@ -118,7 +118,8 @@ main() {
   echo "Next steps:"
   echo "  ${run_cmd} setup    # add an account (sessionKey, hidden paste)"
   echo "  ${run_cmd} serve    # local API gateway on 127.0.0.1:8787"
-  echo "  ${run_cmd} limits   # measured rate-limit windows"
+  echo "  ${run_cmd} limits   # exact limit windows and resets"
+  echo "  ${run_cmd} update   # update to the latest release (accounts kept)"
 }
 
 main "$@"

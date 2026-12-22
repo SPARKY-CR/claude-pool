@@ -1,0 +1,72 @@
+package commands
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// SelfCmd is the exact command the user typed to run this binary
+// ("./claude" inside the install folder, "claude" from PATH, or a
+// full path). Every next-step hint uses it, so copy-paste always
+// works from where the user actually is.
+func SelfCmd() string {
+	if len(os.Args) == 0 || os.Args[0] == "" {
+		return "claude"
+	}
+	if strings.HasSuffix(os.Args[0], ".test") {
+		return "claude"
+	}
+	return os.Args[0]
+}
+
+// InstallDir is the folder holding this binary (update target).
+func InstallDir() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	return filepath.Dir(exe)
+}
+
+// PlainError turns a raw error into one plain line plus the next
+// step, instead of a bare technical message.
+func PlainError(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	lower := strings.ToLower(msg)
+	next := ""
+	switch {
+	case strings.Contains(lower, "no accounts") || strings.Contains(lower, "no cookie") ||
+		strings.Contains(lower, "not found; run setup"):
+		next = "Next: " + SelfCmd() + " setup   (add an account)"
+	case strings.Contains(lower, "passphrase"):
+		next = "Next: run the same command again and type the passphrase used for this backup."
+	case strings.Contains(lower, "cloudflare"):
+		next = "Next: retry with a proxy (" + SelfCmd() + " restore --proxy socks5h://host:port) or the sidecar (--impersonate http://127.0.0.1:8790)."
+	case strings.Contains(lower, "rate limit") || strings.Contains(lower, "429"):
+		next = "Next: wait for the reset shown by " + SelfCmd() + " limits, or add another account with " + SelfCmd() + " setup."
+	case strings.Contains(lower, "usage:"):
+		next = "Next: " + SelfCmd() + " --help"
+	case strings.Contains(lower, "address already in use"):
+		next = "Next: another gateway is already running; check " + SelfCmd() + " logs or use --port 8788."
+	}
+	if next == "" {
+		return "Error: " + msg
+	}
+	return "Error: " + msg + "\n" + next
+}
+
+// Help returns HelpText with the exact invocation path substituted.
+func Help() string {
+	self := SelfCmd()
+	if self == "claude" {
+		return HelpText
+	}
+	return strings.ReplaceAll(HelpText, "claude ", self+" ")
+}

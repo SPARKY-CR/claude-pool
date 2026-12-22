@@ -43,11 +43,16 @@ func Backup(args []string) error {
 	if err != nil {
 		return err
 	}
-	pass := term.ReadHidden("Backup passphrase (hidden): ")
-	again := term.ReadHidden("Repeat passphrase: ")
+	fmt.Println("Backup accounts")
+	fmt.Println("---------------")
+	fmt.Printf("[1/2] Accounts: %s\n", strings.Join(accountNames(p), ", "))
+	fmt.Println("      Choose a passphrase (at least 8 characters). It is hidden while you type.")
+	pass := term.ReadHidden("      Passphrase: ")
+	again := term.ReadHidden("      Repeat passphrase: ")
 	if pass != again {
 		return fmt.Errorf("passphrases do not match; nothing written")
 	}
+	fmt.Println("[2/2] Encrypting backup...")
 	data, err := backup.Encrypt(p, pass)
 	if err != nil {
 		return err
@@ -166,6 +171,9 @@ func Restore(args []string, proxy string) error {
 	if err != nil {
 		return err
 	}
+	if !completeBackup(data) {
+		return fmt.Errorf("that is not a claude backup; paste the whole backup line and retry: %s restore --stdin", SelfCmd())
+	}
 	pass := readPassphrase(stdin)
 	p, err := backup.Decrypt(data, pass)
 	if err != nil {
@@ -178,7 +186,7 @@ func Restore(args []string, proxy string) error {
 			mode = "merge"
 			fmt.Fprintln(os.Stderr, "[3/4] No existing accounts; restoring as merge.")
 		} else {
-			ans := readChoice(stdin, fmt.Sprintf("[3/4] Existing accounts: %s.\n      Merge (keep them) or replace (remove others)? [merge]: ", strings.Join(existing, ", ")))
+			ans := readChoice(stdin, fmt.Sprintf("[3/4] Existing accounts on this device: %s.\n      merge   = keep them and add the backup accounts\n      replace = remove existing accounts not in the backup\n      Choice [merge]: ", strings.Join(existing, ", ")))
 			ans = strings.ToLower(strings.TrimSpace(ans))
 			if ans == "replace" || ans == "r" {
 				mode = "replace"
@@ -189,38 +197,130 @@ func Restore(args []string, proxy string) error {
 	} else {
 		fmt.Fprintf(os.Stderr, "[3/4] Mode: %s.\n", mode)
 	}
-	var validateFn func(backup.Account) error
-	if validate {
-		fmt.Fprintln(os.Stderr, "[4/4] Checking each account (read-only, no chat quota)...")
-		validateFn = func(a backup.Account) error {
-			fmt.Fprintf(os.Stderr, "      checking %s... ", a.Name)
-			client, err := transport.New(transport.CookieHeader(a.Session, a.Clearance), transport.ResolveProxy(proxy))
-			if err != nil {
-				fmt.Fprintln(os.Stderr, "failed")
-				return err
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			orgs, err := client.Organizations(ctx)
-			if err != nil {
-				fmt.Fprintln(os.Stderr, "failed")
-				return err
-			}
-			if len(orgs) == 0 {
-				fmt.Fprintln(os.Stderr, "failed")
-				return fmt.Errorf("no account found")
-			}
-			fmt.Fprintln(os.Stderr, "ok")
-			return nil
-		}
-	} else {
-		fmt.Fprintln(os.Stderr, "[4/4] Skipping account check (--no-validate).")
+	chosen, skippedNames, err := chooseRestorable(p, proxy, validate, stdin)
+	if err != nil {
+		return err
 	}
-	saved, skipped, err := backup.Apply(p, mode, validateFn)
-	if len(saved) > 0 || len(skipped) > 0 {
-		fmt.Print(restoreSummary(saved, skipped, mode))
+	if len(chosen) == 0 {
+		fmt.Print(restoreSummary(nil, skippedNames, mode))
+		return fmt.Errorf("nothing restored; accounts were not saved")
 	}
+	sub := p
+	sub.Accounts = chosen
+	saved, _, err := backup.Apply(sub, mode, nil)
+	fmt.Print(restoreSummary(saved, skippedNames, mode))
 	return err
+}
+
+// checkAccount validates one account read-only and reports plainly.
+func checkAccount(a backup.Account, proxy string) error {
+	fmt.Fprintf(os.Stderr, "      checking %s... ", a.Name)
+	client, err := transport.New(transport.CookieHeader(a.Session, a.Clearance), transport.ResolveProxy(proxy))
+	if err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		var orgs []transport.Org
+		orgs, err = client.Organizations(ctx)
+		if err == nil && len(orgs) == 0 {
+			err = fmt.Errorf("no account found for this cookie")
+		}
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed (%s)\n", plainReason(err))
+		return err
+	}
+	fmt.Fprintln(os.Stderr, "ok")
+	return nil
+}
+
+func plainReason(err error) string {
+	m := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(m, "cloudflare") || strings.Contains(m, "403"):
+		return "Cloudflare blocked this connection"
+	case strings.Contains(m, "401") || strings.Contains(m, "invalid"):
+		return "cookie looks invalid or expired"
+	case strings.Contains(m, "timeout") || strings.Contains(m, "deadline"):
+		return "connection timed out"
+	default:
+		return err.Error()
+	}
+}
+
+// chooseRestorable checks accounts; on failure the user decides:
+// save anyway, retry through a proxy, retry via the sidecar, cancel.
+// A blocked check never silently discards a good backup.
+func chooseRestorable(p backup.Payload, proxy string, validate, stdin bool) (chosen []backup.Account, skipped []string, err error) {
+	if !validate {
+		fmt.Fprintln(os.Stderr, "[4/4] Skipping account check (--no-validate). Accounts will be saved as-is.")
+		return p.Accounts, nil, nil
+	}
+	fmt.Fprintln(os.Stderr, "[4/4] Checking each account (read-only, no chat quota)...")
+	pending := p.Accounts
+	for {
+		var failed []backup.Account
+		for _, a := range pending {
+			if checkAccount(a, proxy) != nil {
+				failed = append(failed, a)
+			} else {
+				chosen = append(chosen, a)
+			}
+		}
+		if len(failed) == 0 {
+			return chosen, skipped, nil
+		}
+		names := make([]string, len(failed))
+		for i, a := range failed {
+			names[i] = a.Name
+		}
+		fmt.Fprintf(os.Stderr, "\n%d account(s) could not be checked: %s\n", len(failed), strings.Join(names, ", "))
+		fmt.Fprintln(os.Stderr, "This often means Cloudflare blocked this connection, not a bad cookie.")
+		fmt.Fprintln(os.Stderr, "  s = save anyway (recommended if this backup worked before)")
+		fmt.Fprintln(os.Stderr, "  p = retry check through a proxy")
+		fmt.Fprintln(os.Stderr, "  i = retry check through the sidecar (impersonate)")
+		fmt.Fprintln(os.Stderr, "  c = cancel, save nothing for these accounts")
+		ans := strings.ToLower(strings.TrimSpace(readChoice(stdin, "Choice [s]: ")))
+		switch ans {
+		case "", "s", "save":
+			return append(chosen, failed...), skipped, nil
+		case "p", "proxy":
+			proxy = strings.TrimSpace(readChoice(stdin, "Proxy (socks5h://host:port or http://host:port): "))
+			if !transport.ValidProxy(proxy) {
+				fmt.Fprintln(os.Stderr, "Bad proxy address; try again.")
+				pending = failed
+				// re-ask without rechecking: loop with invalid marker
+				chosen, skipped, err = chooseRestorableRetry(failed, chosen, skipped, proxy, stdin)
+				return chosen, skipped, err
+			}
+			pending = failed
+		case "i", "impersonate", "sidecar":
+			url := strings.TrimSpace(readChoice(stdin, "Sidecar URL [http://127.0.0.1:8790]: "))
+			if url == "" {
+				url = "http://127.0.0.1:8790"
+			}
+			os.Setenv("CLAUDE_IMPERSONATE_URL", url)
+			pending = failed
+		case "c", "cancel":
+			for _, a := range failed {
+				skipped = append(skipped, a.Name)
+			}
+			return chosen, skipped, nil
+		default:
+			fmt.Fprintln(os.Stderr, "Unknown choice; type s, p, i or c.")
+			pending = failed
+			// avoid recheck loop on typo: ask again via retry helper
+			return chooseRestorableRetry(failed, chosen, skipped, proxy, stdin)
+		}
+	}
+}
+
+func chooseRestorableRetry(failed, chosen []backup.Account, skipped []string, proxy string, stdin bool) ([]backup.Account, []string, error) {
+	// Re-enter the choice loop by checking once more only when a
+	// route changed; for a typo/bad proxy this rechecks quickly and
+	// re-offers the same choices instead of discarding anything.
+	p := backup.Payload{Accounts: failed}
+	more, skip, err := chooseRestorable(p, proxy, true, stdin)
+	return append(chosen, more...), append(skipped, skip...), err
 }
 
 // readPassphrase: with --stdin the backup occupies stdin, so the
@@ -279,11 +379,11 @@ func backupSummary(file string, p backup.Payload, size int, stdout bool) string 
 	fmt.Fprintf(&b, "Size      : %d bytes\n", size)
 	b.WriteString("Encrypted : yes - passphrase required to restore\n")
 	if stdout {
-		b.WriteString("Restore   : claude restore --stdin\n")
+		fmt.Fprintf(&b, "Restore   : %s restore --stdin\n", SelfCmd())
 		b.WriteString("Note      : paste the printed line, then enter the passphrase. Keep both private.\n")
 	} else {
 		fmt.Fprintf(&b, "Copy      : cat %s\n", file)
-		fmt.Fprintf(&b, "Restore   : claude restore %s\n", file)
+		fmt.Fprintf(&b, "Restore   : %s restore %s\n", SelfCmd(), file)
 		b.WriteString("Note      : keep the file and passphrase private; without the passphrase it cannot be restored.\n")
 	}
 	return b.String()
@@ -300,8 +400,9 @@ func restoreSummary(saved, skipped []string, mode string) string {
 	}
 	b.WriteString("\n")
 	if len(skipped) > 0 {
-		fmt.Fprintf(&b, "Skipped   : %d (%s) - validation failed\n", len(skipped), strings.Join(skipped, ", "))
+		fmt.Fprintf(&b, "Skipped   : %d (%s) - not saved\n", len(skipped), strings.Join(skipped, ", "))
 	}
-	b.WriteString("Check     : claude accounts\n")
+	fmt.Fprintf(&b, "Check     : %s accounts\n", SelfCmd())
+	fmt.Fprintf(&b, "Chat      : %s\n", SelfCmd())
 	return b.String()
 }

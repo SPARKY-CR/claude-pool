@@ -44,7 +44,7 @@ func Banner(title, subtitle string, p Palette, color bool, width int) []string {
 
 // Step is a numbered setup step heading.
 func Step(n int, text string, p Palette, color bool) string {
-	return paint("  "+itoa(n)+". "+text, p.Head, color)
+	return paint("  ["+itoa(n)+"/3] "+text, p.Head, color)
 }
 
 func itoa(n int) string {

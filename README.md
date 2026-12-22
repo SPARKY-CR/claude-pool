@@ -608,6 +608,7 @@ Move accounts to another device (for example Termux) without
 extracting sessionKeys again:
 
 ```sh
+claude update          # self-update to latest release (accounts kept)
 claude backup                 # encrypted file, passphrase asked hidden twice
 claude backup --stdout        # base64 text for copy/paste transfer
 claude restore claude-backup-YYYYMMDD-HHMMSS.json

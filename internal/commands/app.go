@@ -25,7 +25,22 @@ import (
 	"claude/internal/transport"
 )
 
-const HelpText = `Commands:
+const HelpText = `claude-pool - Claude accounts as a model for you and your agents.
+
+Usage:
+  claude                 Start chat
+  claude "message"       One-shot message
+  claude setup           Add an account (hidden sessionKey paste)
+  claude serve           Local API gateway for agents (127.0.0.1:8787)
+  claude accounts        Account health table (read-only)
+  claude limits          Exact limit windows and reset times
+  claude logs            Gateway log (diagnosis)
+  claude backup          Encrypted account backup
+  claude restore --stdin Restore from pasted backup text
+  claude update          Update to the latest release
+  claude --version       Show version
+
+Chat commands:
   /new             New conversation
   /list            List conversations (/list all shows hidden)
   /search <text>   Search conversation titles
@@ -71,8 +86,9 @@ Setup:  claude setup [--account main] [--proxy <url>]
 Chat:   claude [--account main] [--proxy <url>] [--style warm]
 Serve:  claude serve [--port 8787] [--impersonate http://127.0.0.1:8790]
 Backup: claude backup [file] [--stdout]  (encrypted accounts)
-Restore: claude restore <file> [--merge|--replace]
+Restore: claude restore <file> [--merge|--replace] [--no-validate]
          claude restore --stdin   (paste backup text, Enter, then passphrase)
+Update:  claude update [--check]   (latest release, accounts kept)
 Logs:   claude logs [--tail N] [--follow]   (gateway log, rate-limit diagnosis)
 Health: claude accounts [--json]   (read-only account check: ok/invalid/limited/...)
         claude health [--json]     (same check)
@@ -458,8 +474,9 @@ func setupWithIO(account, proxy string, u *setupIO) error {
 	u.println(render.Panel([][2]string{
 		{"Account", strings.Join(savedNames, ", ")},
 		{"Proxy", proxyShown},
-		{"Chat", "claude --account " + savedNames[0]},
-		{"API", "claude serve"},
+		{"Chat", SelfCmd() + " --account " + savedNames[0]},
+		{"API", SelfCmd() + " serve"},
+		{"Health", SelfCmd() + " accounts"},
 	}, p, u.color, u.width)...)
 	return nil
 }
@@ -873,18 +890,19 @@ func (a *App) agentLoop(reply string) {
 func (a *App) Run() error {
 	if err := a.connect(a.Account); err != nil {
 		fmt.Println(err)
-		fmt.Println("\n1. Open claude.ai in your browser (signed in).")
-		fmt.Println("2. Copy the sessionKey cookie value.")
-		fmt.Println("3. Run: claude setup")
+		fmt.Println("\nNo account yet. Add one:")
+		fmt.Println("  [1/3] Open claude.ai in your browser (signed in).")
+		fmt.Println("  [2/3] Copy the sessionKey cookie value.")
+		fmt.Println("  [3/3] Run: " + SelfCmd() + " setup")
 		return err
 	}
 	a.resumeLast()
 	a.interactive = true
 	a.header()
-	fmt.Println(a.dim("  Type a message, or /help for commands. Ctrl+C stops a reply."))
+	fmt.Println(a.dim("  Type a message and press Enter. /help = commands, /exit = quit, Ctrl+C stops a reply."))
 	for {
 		a.statusLine()
-		line, err := a.editor.ReadLine("> ")
+		line, err := a.editor.ReadLine("You: ")
 		if err == term.ErrInterrupt {
 			continue
 		}
@@ -932,7 +950,7 @@ func (a *App) command(line string) bool {
 	case "/exit", "/q":
 		return true
 	case "/help", "/h":
-		fmt.Print(HelpText)
+		fmt.Print(Help())
 	case "/new", "/n":
 		a.conv, a.convTitle = "", ""
 		a.convsByAccount = nil

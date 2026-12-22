@@ -1,0 +1,34 @@
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+      - name: test
+        run: |
+          go vet ./...
+          go test ./...
+          python3 -m py_compile impersonate_proxy.py sync_hermes_models.py
+      - name: build all platforms
+        env:
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+        run: bash ci/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: claude-pool-binaries
+          path: dist/
+      - name: release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*

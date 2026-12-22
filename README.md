@@ -621,3 +621,9 @@ account read-only before writing it, asks merge vs replace when
 accounts already exist (`--merge` / `--replace` to skip the prompt),
 and rejects a wrong passphrase or a tampered file. Treat the backup
 file plus passphrase like a password.
+
+Restore is a numbered 4-step flow and never waits silently:
+`[1/4]` paste the backup text and press Enter (one-line base64 needs
+Enter only; multi-line finishes with Ctrl+D, in Termux tap CTRL then
+D), `[2/4]` hidden passphrase, `[3/4]` merge or replace, `[4/4]`
+read-only account check with per-account progress, then a summary.

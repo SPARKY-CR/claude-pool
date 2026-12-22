@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"fmt"
@@ -19,6 +20,12 @@ import (
 
 // Backup: claude backup [file] [--stdout]
 // Restore: claude restore [file|--stdin] [--merge|--replace] [--no-validate]
+//
+// Terminal UX pattern (numbered steps, never a silent wait): every
+// interactive stage announces itself before reading, states how to
+// finish it (Enter / Ctrl+D), and confirms receipt. A paste that is
+// already complete (one-line base64 backup) proceeds on Enter alone;
+// EOF is only a fallback for multi-line input.
 func Backup(args []string) error {
 	stdout := false
 	file := ""
@@ -64,6 +71,61 @@ func Backup(args []string) error {
 	return nil
 }
 
+// restoreIntro is shown before any reading so the user is never
+// staring at a silent terminal.
+func restoreIntro(stdin bool) string {
+	var b strings.Builder
+	b.WriteString("Restore accounts\n")
+	b.WriteString("----------------\n")
+	if stdin {
+		b.WriteString("[1/4] Paste the backup text, then press Enter.\n")
+		b.WriteString("      One-line backup: Enter is enough. Multi-line: finish with Ctrl+D\n")
+		b.WriteString("      (Termux: tap CTRL, then D).\n")
+		b.WriteString("> ")
+	} else {
+		b.WriteString("[1/4] Backup file read.\n")
+	}
+	return b.String()
+}
+
+// completeBackup reports whether pasted text already forms a whole
+// backup (base64 line or JSON envelope), so Enter can finish step 1.
+func completeBackup(data []byte) bool {
+	trim := strings.TrimSpace(string(data))
+	if trim == "" {
+		return false
+	}
+	if !strings.HasPrefix(trim, "{") {
+		raw, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(trim), ""))
+		if err != nil {
+			return false
+		}
+		trim = strings.TrimSpace(string(raw))
+	}
+	return strings.HasPrefix(trim, "{") && strings.Contains(trim, `"claude-backup-v1"`) && strings.HasSuffix(trim, "}")
+}
+
+// readBackupPaste reads until the paste is complete or EOF.
+func readBackupPaste(r io.Reader) ([]byte, error) {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	var acc []byte
+	for sc.Scan() {
+		acc = append(acc, sc.Bytes()...)
+		acc = append(acc, '\n')
+		if completeBackup(acc) {
+			return acc, nil
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	if len(strings.TrimSpace(string(acc))) == 0 {
+		return nil, fmt.Errorf("no backup text received; nothing restored")
+	}
+	return acc, nil
+}
+
 func Restore(args []string, proxy string) error {
 	stdin, mode, validate := false, "", true
 	file := ""
@@ -87,12 +149,19 @@ func Restore(args []string, proxy string) error {
 	var data []byte
 	var err error
 	if stdin {
-		data, err = io.ReadAll(os.Stdin)
+		fmt.Fprint(os.Stderr, restoreIntro(true))
+		data, err = readBackupPaste(os.Stdin)
+		if err == nil {
+			fmt.Fprintf(os.Stderr, "Backup received (%d chars).\n", len(strings.TrimSpace(string(data))))
+		}
 	} else {
 		if file == "" {
-			return fmt.Errorf("usage: claude restore <file> [--merge|--replace]")
+			return fmt.Errorf("usage: claude restore <file> [--merge|--replace] or claude restore --stdin")
 		}
 		data, err = os.ReadFile(file)
+		if err == nil {
+			fmt.Fprint(os.Stderr, restoreIntro(false))
+		}
 	}
 	if err != nil {
 		return err
@@ -102,13 +171,14 @@ func Restore(args []string, proxy string) error {
 	if err != nil {
 		return err
 	}
+	fmt.Fprintf(os.Stderr, "Backup opened: %d account(s) (%s).\n", len(p.Accounts), strings.Join(accountNames(p), ", "))
 	existing := transport.ListAccounts()
 	if mode == "" {
 		if len(existing) == 0 {
 			mode = "merge"
+			fmt.Fprintln(os.Stderr, "[3/4] No existing accounts; restoring as merge.")
 		} else {
-			ed := &term.Editor{}
-			ans, _ := ed.ReadLine(fmt.Sprintf("Existing accounts: %s. Merge or replace? [merge]: ", strings.Join(existing, ", ")))
+			ans := readChoice(stdin, fmt.Sprintf("[3/4] Existing accounts: %s.\n      Merge (keep them) or replace (remove others)? [merge]: ", strings.Join(existing, ", ")))
 			ans = strings.ToLower(strings.TrimSpace(ans))
 			if ans == "replace" || ans == "r" {
 				mode = "replace"
@@ -116,25 +186,35 @@ func Restore(args []string, proxy string) error {
 				mode = "merge"
 			}
 		}
+	} else {
+		fmt.Fprintf(os.Stderr, "[3/4] Mode: %s.\n", mode)
 	}
 	var validateFn func(backup.Account) error
 	if validate {
+		fmt.Fprintln(os.Stderr, "[4/4] Checking each account (read-only, no chat quota)...")
 		validateFn = func(a backup.Account) error {
+			fmt.Fprintf(os.Stderr, "      checking %s... ", a.Name)
 			client, err := transport.New(transport.CookieHeader(a.Session, a.Clearance), transport.ResolveProxy(proxy))
 			if err != nil {
+				fmt.Fprintln(os.Stderr, "failed")
 				return err
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			orgs, err := client.Organizations(ctx)
 			if err != nil {
+				fmt.Fprintln(os.Stderr, "failed")
 				return err
 			}
 			if len(orgs) == 0 {
+				fmt.Fprintln(os.Stderr, "failed")
 				return fmt.Errorf("no account found")
 			}
+			fmt.Fprintln(os.Stderr, "ok")
 			return nil
 		}
+	} else {
+		fmt.Fprintln(os.Stderr, "[4/4] Skipping account check (--no-validate).")
 	}
 	saved, skipped, err := backup.Apply(p, mode, validateFn)
 	if len(saved) > 0 || len(skipped) > 0 {
@@ -144,28 +224,36 @@ func Restore(args []string, proxy string) error {
 }
 
 // readPassphrase: with --stdin the backup occupies stdin, so the
-// passphrase is read from the terminal directly.
+// passphrase is read hidden from the terminal directly.
 func readPassphrase(fromStdin bool) string {
+	prompt := "[2/4] Backup passphrase (hidden, then Enter): "
 	if !fromStdin {
-		return term.ReadHidden("Backup passphrase (hidden): ")
+		return term.ReadHidden(prompt)
 	}
 	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
 	if err != nil {
-		return term.ReadHidden("Backup passphrase (hidden): ")
+		return term.ReadHidden(prompt)
 	}
 	defer tty.Close()
-	fmt.Fprint(tty, "Backup passphrase (hidden): ")
-	buf := make([]byte, 0, 128)
-	one := make([]byte, 1)
-	for {
-		n, err := tty.Read(one)
-		if err != nil || n == 0 || one[0] == '\n' {
-			break
-		}
-		buf = append(buf, one[0])
+	return term.ReadHiddenFrom(tty, prompt)
+}
+
+// readChoice reads the merge/replace answer from the terminal when
+// stdin carried the backup paste.
+func readChoice(fromStdin bool, prompt string) string {
+	if !fromStdin {
+		ed := &term.Editor{}
+		ans, _ := ed.ReadLine(prompt)
+		return ans
 	}
-	fmt.Fprintln(tty)
-	return strings.TrimRight(string(buf), "\r")
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		ed := &term.Editor{}
+		ans, _ := ed.ReadLine(prompt)
+		return ans
+	}
+	defer tty.Close()
+	return term.ReadLineFrom(tty, prompt)
 }
 
 func accountNames(p backup.Payload) []string {

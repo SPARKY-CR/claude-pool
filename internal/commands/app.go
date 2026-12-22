@@ -72,6 +72,7 @@ Chat:   claude [--account main] [--proxy <url>] [--style warm]
 Serve:  claude serve [--port 8787] [--impersonate http://127.0.0.1:8790]
 Backup: claude backup [file] [--stdout]  (encrypted accounts)
 Restore: claude restore <file> [--merge|--replace]
+         claude restore --stdin   (paste backup text, Enter, then passphrase)
 Logs:   claude logs [--tail N] [--follow]   (gateway log, rate-limit diagnosis)
 Health: claude accounts [--json]   (read-only account check: ok/invalid/limited/...)
         claude health [--json]     (same check)

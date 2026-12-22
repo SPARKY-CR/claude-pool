@@ -30,6 +30,25 @@ func ReadHidden(prompt string) string {
 	return strings.TrimRight(line, "\r\n")
 }
 
+// ReadHiddenFrom reads a hidden line from a specific terminal (e.g.
+// /dev/tty when stdin carries piped/pasted data).
+func ReadHiddenFrom(f *os.File, prompt string) string {
+	f.WriteString(prompt)
+	if restoreEcho, ok := echoOff(f); ok {
+		defer restoreEcho()
+	}
+	line, _ := bufio.NewReader(f).ReadString('\n')
+	f.WriteString("\n")
+	return strings.TrimRight(line, "\r\n")
+}
+
+// ReadLineFrom reads one visible line from a specific terminal.
+func ReadLineFrom(f *os.File, prompt string) string {
+	f.WriteString(prompt)
+	line, _ := bufio.NewReader(f).ReadString('\n')
+	return strings.TrimRight(line, "\r\n")
+}
+
 type Editor struct {
 	History  []string
 	Complete func(prefix string) []string

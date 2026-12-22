@@ -29,3 +29,50 @@ func TestRestoreSummary(t *testing.T) {
 		}
 	}
 }
+
+func TestRestoreIntro(t *testing.T) {
+	out := restoreIntro(true)
+	for _, want := range []string{"[1/4]", "Paste the backup text", "Enter", "Ctrl+D", "CTRL, then D"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in:\n%s", want, out)
+		}
+	}
+}
+
+func TestReadBackupPasteOneLine(t *testing.T) {
+	// One-line base64 backup finishes on Enter; trailing input unread.
+	raw := []byte(`{"magic":"claude-backup-v1","data":"x"}`)
+	line := "eyJtYWdpYyI6ImNsYXVkZS1iYWNrdXAtdjEiLCJkYXRhIjoieCJ9"
+	_ = raw
+	data, err := readBackupPaste(strings.NewReader(line + "\nEXTRA\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "EXTRA") {
+		t.Fatalf("read past complete paste: %s", data)
+	}
+	if !completeBackup(data) {
+		t.Fatalf("not complete: %s", data)
+	}
+}
+
+func TestReadBackupPasteMultilineEOF(t *testing.T) {
+	data, err := readBackupPaste(strings.NewReader("{\n  \"magic\": \"claude-backup-v1\"\n}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !completeBackup(data) {
+		t.Fatalf("not complete: %s", data)
+	}
+	if _, err := readBackupPaste(strings.NewReader("\n")); err == nil {
+		t.Fatal("empty paste must error")
+	}
+}
+
+func TestHelpRestoreStdin(t *testing.T) {
+	for _, want := range []string{"claude restore --stdin", "lib/impersonate_proxy.py"} {
+		if !strings.Contains(HelpText, want) {
+			t.Fatalf("help missing %q", want)
+		}
+	}
+}

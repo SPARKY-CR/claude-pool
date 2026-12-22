@@ -177,9 +177,10 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			"id": id, "object": "chat.completion", "created": created, "model": model,
 			"choices": []any{map[string]any{"index": 0, "message": msg, "finish_reason": finish}},
 			"usage": map[string]any{
-				"prompt_tokens":     estimateTokens(out.PromptSent),
-				"completion_tokens": estimateTokens(res.Text),
-				"total_tokens":      estimateTokens(out.PromptSent) + estimateTokens(res.Text),
+				"prompt_tokens":         estimateTokens(out.PromptSent),
+				"completion_tokens":     estimateTokens(res.Text),
+				"total_tokens":          estimateTokens(out.PromptSent) + estimateTokens(res.Text),
+				"prompt_tokens_details": map[string]any{"cached_tokens": cacheReadTokens(out)},
 			},
 		})
 		return

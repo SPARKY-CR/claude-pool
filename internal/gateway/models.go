@@ -238,6 +238,26 @@ func (s *Server) resolveWebModel(ctx context.Context, requested string) (string,
 			return requested, enabled
 		}
 	}
+	// API-style ids (claude-sonnet-4-5-20250929) map to the newest
+	// live catalog model of the same family instead of silently
+	// using the account default.
+	for _, fam := range []string{"opus", "sonnet", "haiku"} {
+		if strings.Contains(strings.ToLower(requested), fam) {
+			for _, m := range cat.models {
+				if strings.Contains(strings.ToLower(m.ID), fam) && m.Available() {
+					enabled := map[string]bool{}
+					for account, models := range cat.perAcct {
+						for _, am := range models {
+							if am.ID == m.ID && am.Available() {
+								enabled[account] = true
+							}
+						}
+					}
+					return m.ID, enabled
+				}
+			}
+		}
+	}
 	return config.Get("web_model"), nil
 }
 

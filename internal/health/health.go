@@ -136,6 +136,11 @@ func RealProbe(proxy string) Probe {
 			res.Status, res.Reason = Classify(err)
 			return res
 		}
+		if len(models) == 0 {
+			res.Status = accounts.HealthInvalid
+			res.Reason = "no models for this cookie; run setup with a fresh sessionKey"
+			return res
+		}
 		for _, m := range models {
 			if m.Default {
 				res.DefaultModel = m.ID
@@ -149,6 +154,11 @@ func RealProbe(proxy string) Probe {
 					break
 				}
 			}
+		}
+		if res.DefaultModel == "" {
+			res.Status = accounts.HealthInvalid
+			res.Reason = "no usable model for this cookie; run setup with a fresh sessionKey"
+			return res
 		}
 		res.Status = accounts.HealthOK
 		// Usage windows when present (free accounts often expose

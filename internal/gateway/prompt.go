@@ -140,7 +140,8 @@ func compressTurns(turns []Turn, budget int) string {
 	older, recent := turns[:split], turns[split:]
 	recentText := renderTurns(recent)
 	if runeLen(recentText) > budget {
-		recentText = truncateRunes(recentText, budget)
+		r := []rune(recentText)
+		recentText = "[...earlier part omitted...]\n" + string(r[len(r)-budget+30:])
 	}
 	summaryBudget := budget - runeLen(recentText)
 	if summaryBudget <= 0 || len(older) == 0 {
@@ -186,7 +187,7 @@ func promptHead(system string, tools []Tool, toolChoice string) string {
 		head.WriteString("System instructions:\n" + strings.TrimSpace(system) + "\n\n")
 	}
 	if len(tools) > 0 {
-		head.WriteString(toolProtocol(tools, toolChoice))
+		head.WriteString(toolProtocol(slimTools(tools), toolChoice))
 	}
 	return head.String()
 }
@@ -231,9 +232,11 @@ func buildRecapPromptHead(head string, prior, delta []Turn) string {
 // conversation that already holds system, tools and earlier history.
 func buildDeltaPrompt(tools []Tool, toolChoice string, toolsChanged bool, delta []Turn) string {
 	var b strings.Builder
-	if toolsChanged && len(tools) > 0 {
+	if toolsChanged && len(tools) == 0 {
+		b.WriteString("[Tools updated: no tools are available now. Do not call any tool.]\n")
+	} else if toolsChanged && len(tools) > 0 {
 		b.WriteString("[Tools updated. Use this tool list from now on.]\n")
-		b.WriteString(toolProtocol(tools, toolChoice))
+		b.WriteString(toolProtocol(slimTools(tools), toolChoice))
 	} else if toolChoice != "" && toolChoice != "auto" && len(tools) > 0 {
 		b.WriteString(choiceLine(toolChoice))
 	}
@@ -388,6 +391,7 @@ func validateCalls(calls []ToolCall, tools []Tool) string {
 			Required   []string `json:"required"`
 			Properties map[string]struct {
 				Type string `json:"type"`
+				Enum []any  `json:"enum"`
 			} `json:"properties"`
 			AdditionalProperties *bool `json:"additionalProperties"`
 		}
@@ -406,6 +410,19 @@ func validateCalls(calls []ToolCall, tools []Tool) string {
 					return fmt.Sprintf("arguments for %q contain unknown field %q", c.Name, key)
 				}
 				continue
+			}
+			if len(prop.Enum) > 0 {
+				okEnum := false
+				for _, e := range prop.Enum {
+					eb, _ := json.Marshal(e)
+					vb, _ := json.Marshal(val)
+					if string(eb) == string(vb) {
+						okEnum = true
+					}
+				}
+				if !okEnum {
+					return fmt.Sprintf("field %q of %q must be one of the allowed values", key, c.Name)
+				}
 			}
 			if prop.Type != "" && !jsonTypeMatches(val, prop.Type) {
 				return fmt.Sprintf("field %q of %q must be %s", key, c.Name, prop.Type)
@@ -443,11 +460,25 @@ func jsonTypeMatches(val any, typ string) bool {
 
 // validateToolOutput parses and validates model output. problem is ""
 // when the output is clean (plain text or valid calls only).
-func validateToolOutput(text string, tools []Tool) (clean string, calls []ToolCall, problem string) {
+func validateToolOutput(text string, tools []Tool) (string, []ToolCall, string) {
+	return validateToolOutputChoice(text, tools, "")
+}
+func validateToolOutputChoice(text string, tools []Tool, choice string) (clean string, calls []ToolCall, problem string) {
 	clean, calls = parseToolCalls(text)
-	if len(tools) == 0 {
-		// No tools offered: never surface tool calls.
+	if len(tools) == 0 || choice == "none" {
+		if len(calls) > 0 || looksLikeToolAttempt(clean) {
+			return stripToolProtocol(text), nil, "tool call not allowed in this reply"
+		}
 		return clean, nil, ""
+	}
+	if choice == "required" && len(calls) == 0 {
+		return clean, calls, "a tool call is required in this reply"
+	}
+	if strings.HasPrefix(choice, "name:") {
+		want := strings.TrimPrefix(choice, "name:")
+		if len(calls) == 0 || calls[0].Name != want {
+			return clean, calls, "tool " + want + " must be called in this reply"
+		}
 	}
 	if looksLikeToolAttempt(clean) {
 		return clean, calls, "a tool-call block was malformed or incomplete"

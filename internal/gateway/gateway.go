@@ -78,11 +78,12 @@ type gwRequest struct {
 
 // outcome is a completed request plus reporting details.
 type outcome struct {
-	Result     Result
-	Account    string                  // pooled account used, or "official"
-	PromptSent string                  // what was actually sent (for honest estimates)
-	Usage      []transport.UsageWindow // real quota windows, when known
-	Rotated    bool                    // long session rotated to fresh context
+	Result        Result
+	Account       string                  // pooled account used, or "official"
+	PromptSent    string                  // what was actually sent
+	ContextTokens int                     // estimated full context incl. cached delta history
+	Usage         []transport.UsageWindow // real quota windows, when known
+	Rotated       bool                    // long session rotated to fresh context
 }
 
 type Server struct {
@@ -196,6 +197,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/models", s.auth(s.handleModels))
 	mux.HandleFunc("/v1/chat/completions", s.auth(s.handleChat))
 	mux.HandleFunc("/v1/messages", s.auth(s.handleMessages))
+	mux.HandleFunc("/v1/messages/count_tokens", s.auth(s.handleCountTokens))
 	mux.HandleFunc("/v1/usage", s.auth(s.handleUsage))
 	mux.HandleFunc("/v1/limits", s.auth(s.handleLimits))
 	mux.HandleFunc("/v1/accounts", s.auth(s.handleAccounts))
@@ -940,7 +942,7 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 		}
 		s.mu.Unlock()
 		info.mode = mode
-		out = outcome{Result: res, Account: account, PromptSent: prompt,
+		out = outcome{Result: res, Account: account, PromptSent: prompt, ContextTokens: estimateTokens(fullPrompt),
 			Rotated: rotate && !convGone && !aux}
 		uctx, cancel := s.withShortTimeout(ctx)
 		if windows, uerr := s.Runner.Usage(uctx, account); uerr == nil {
@@ -956,7 +958,7 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 // the same conversation, to re-emit in the strict format; if that also
 // fails, protocol markers are stripped and no calls are returned.
 func (s *Server) validateAndRepair(ctx context.Context, req gwRequest, account, webModel string, res Result) Result {
-	clean, calls, problem := validateToolOutput(res.Text, req.Tools)
+	clean, calls, problem := validateToolOutputChoice(res.Text, req.Tools, req.ToolChoice)
 	if problem == "" {
 		res.Text, res.Calls = clean, calls
 		return res
@@ -981,7 +983,7 @@ func (s *Server) validateAndRepair(ctx context.Context, req gwRequest, account, 
 		"duration_ms", time.Since(repairStart).Milliseconds(),
 	)
 	if err == nil {
-		clean2, calls2, problem2 := validateToolOutput(repaired.Text, req.Tools)
+		clean2, calls2, problem2 := validateToolOutputChoice(repaired.Text, req.Tools, req.ToolChoice)
 		if problem2 == "" {
 			res.Text, res.Calls = clean2, calls2
 			if repaired.Thinking != "" {
@@ -1086,6 +1088,8 @@ func webModel() string { return config.Get("web_model") }
 
 func effortFrom(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "none", "minimal", "off":
+		return "off"
 	case "low", "medium", "high", "xhigh", "max":
 		return strings.ToLower(strings.TrimSpace(raw))
 	}

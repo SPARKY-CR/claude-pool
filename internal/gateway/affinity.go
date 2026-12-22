@@ -129,7 +129,7 @@ func turnHashes(turns []Turn) []string {
 func toolsHash(tools []Tool) string {
 	var b strings.Builder
 	for _, t := range tools {
-		b.WriteString(t.Name + "|" + string(t.Schema) + ";")
+		b.WriteString(t.Name + "|" + t.Description + "|" + string(t.Schema) + ";")
 	}
 	return hashOf(b.String())
 }

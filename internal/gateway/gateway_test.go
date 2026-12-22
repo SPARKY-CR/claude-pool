@@ -302,9 +302,9 @@ func TestParseToolCallsDefensive(t *testing.T) {
 }
 
 // Regression: agents send API model ids, which the Claude web endpoint
-// rejects with HTTP 400. The gateway must send no model (account
-// default, like the CLI) unless web_model is configured.
-func TestGatewaySendsNoWebModelByDefault(t *testing.T) {
+// rejects with HTTP 400. The gateway maps them to the newest live
+// catalog model of the same family, never the raw API id.
+func TestGatewayMapsAPIModelToLiveFamily(t *testing.T) {
 	setupHome(t, "a1")
 	fr := &fakeRunner{reply: "ok"}
 	srv := testServer(fr)
@@ -313,8 +313,8 @@ func TestGatewaySendsNoWebModelByDefault(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("code %d body %s", rec.Code, rec.Body.String())
 	}
-	if len(fr.models) != 1 || fr.models[0] != "" {
-		t.Fatalf("web model sent: %q, want empty", fr.models)
+	if len(fr.models) != 1 || !strings.Contains(fr.models[0], "sonnet") || fr.models[0] == "claude-sonnet-4-5-20250929" {
+		t.Fatalf("web model sent: %q, want live sonnet id", fr.models)
 	}
 	if !strings.Contains(rec.Body.String(), "claude-sonnet-4-5-20250929") {
 		t.Fatalf("requested model should be echoed: %s", rec.Body.String())

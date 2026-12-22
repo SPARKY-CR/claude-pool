@@ -126,7 +126,10 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	effort := ""
 	think := false
-	if req.Thinking != nil && req.Thinking.Type == "enabled" {
+	if req.Thinking != nil && req.Thinking.Type == "disabled" {
+		effort = "off"
+	}
+	if req.Thinking != nil && (req.Thinking.Type == "enabled" || req.Thinking.Type == "adaptive") {
 		think = true
 		switch {
 		case req.Thinking.BudgetTokens >= 16000:
@@ -146,8 +149,10 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		Turns: turns, Model: model, RequestedModel: requestedOrDash(req.Model), Effort: effort, SessionID: sessionHeader(r)}
 	usage := func(out outcome) map[string]any {
 		return map[string]any{
-			"input_tokens":  estimateTokens(out.PromptSent),
-			"output_tokens": estimateTokens(out.Result.Text),
+			"input_tokens":                estimateTokens(out.PromptSent),
+			"cache_creation_input_tokens": 0,
+			"cache_read_input_tokens":     cacheReadTokens(out),
+			"output_tokens":               estimateTokens(out.Result.Text),
 		}
 	}
 	blocks := func(res Result) ([]any, string) {
@@ -271,4 +276,38 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		"usage": map[string]any{"output_tokens": estimateTokens(res.Text)},
 	})
 	event("message_stop", map[string]any{"type": "message_stop"})
+}
+
+func cacheReadTokens(out outcome) int {
+	if d := out.ContextTokens - estimateTokens(out.PromptSent); d > 0 {
+		return d
+	}
+	return 0
+}
+
+// handleCountTokens estimates input tokens locally; no upstream call,
+// no quota. Shape matches Anthropic count_tokens.
+func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeAPIError(w, r, 405, "invalid_request_error", "Method not allowed.")
+		return
+	}
+	var req anRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<20)).Decode(&req); err != nil {
+		writeAPIError(w, r, 400, "invalid_request_error", "Bad JSON body.")
+		return
+	}
+	var b strings.Builder
+	b.WriteString(anSystemText(req.System))
+	for _, m := range req.Messages {
+		for _, blk := range anBlocks(m.Content) {
+			b.WriteString(blk.Text)
+			b.WriteString(string(blk.Input))
+			b.WriteString(anSystemText(blk.Content))
+		}
+	}
+	for _, t := range req.Tools {
+		b.WriteString(t.Name + t.Description + string(t.InputSchema))
+	}
+	writeJSON(w, 200, map[string]any{"input_tokens": estimateTokens(b.String())})
 }

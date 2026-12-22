@@ -670,13 +670,10 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 		case convGone:
 			convReason = "conv_gone"
 		}
-		usedOrphan := false
-		if convID == "" && !convGone {
-			if orphan := s.claimOrphan(account); orphan != "" {
-				convID, usedOrphan = orphan, true
-				convReason = "orphan_reuse"
-			}
-		}
+		// Inline-created conversations are not safely reusable after a
+		// failed first send: Claude may never have created the chat, and
+		// continuing its locally generated id returns 404. Always let
+		// the runner create a fresh conversation when convID is empty.
 		convKind := "create"
 		if convID != "" {
 			convKind = "reuse"
@@ -829,9 +826,13 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 				"wait_sec", int(wait.Seconds()),
 				"retry_after", te.RetryAfter,
 			)
-			if convID == "" && res.ConvID != "" {
-				convID = res.ConvID // reuse created conversation
-				convKind = "reuse"
+			if convID == "" {
+				// The 429 may mean the inline-created chat never existed.
+				// Do not adopt res.ConvID: retrying it can 404 and bench a
+				// healthy account. Keep convID empty so the runner mints
+				// a fresh conversation for the retry.
+				convKind = "create"
+				convReason = "short_429_fresh_retry"
 			}
 			timer := time.NewTimer(wait)
 			select {
@@ -845,18 +846,8 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 			if !streamed {
 				s.noteAccountOutcome(info, account, runErr)
 			}
-			// A conversation created for this attempt whose send
-			// failed before any text is an orphan: remember it
-			// for reuse instead of leaving an empty chat behind
-			// on every failed attempt.
-			if !streamed && convID == "" && res.ConvID != "" {
-				s.recordOrphan(account, res.ConvID)
-				s.logEvent(info, "conv_orphan_saved",
-					"account", account,
-					"reason", errorCode(runErr),
-					"attempt", attempt,
-				)
-			}
+			// Never persist a failed inline-created conversation id for
+			// later reuse; it may not exist server-side.
 			var te *transport.Error
 			if errors.As(runErr, &te) && !streamed {
 				switch {
@@ -924,9 +915,6 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 		// index rotated-out turns, store the session for delta.
 		s.mu.Lock()
 		s.loadSessionsLocked()
-		if usedOrphan {
-			delete(s.orphanConvs, account)
-		}
 		if aux {
 			if res.ConvID != "" {
 				s.auxConvs[account] = res.ConvID

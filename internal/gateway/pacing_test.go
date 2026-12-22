@@ -26,6 +26,7 @@ func (f *flakyRunner) Run(ctx context.Context, account string, req CoreRequest, 
 	if f.failTimes > 0 {
 		f.failTimes--
 		f.calls = append(f.calls, account)
+		f.convs = append(f.convs, req.ConversationID)
 		conv := req.ConversationID
 		if conv == "" {
 			conv = "conv-" + account
@@ -50,6 +51,18 @@ func TestShort429RetriedInsideGateway(t *testing.T) {
 	}
 	if len(fr.calls) != 3 {
 		t.Fatalf("expected 3 attempts, got %v", fr.calls)
+	}
+	// Regression (2026-12-22): a short 429 on the first send of an
+	// inline-created conversation must retry with a FRESH
+	// conversation. Adopting the failed id continued a chat Claude
+	// may never have created, producing 404 and benching the account.
+	for i, conv := range fr.convs {
+		if conv != "" {
+			t.Fatalf("attempt %d continued incomplete conversation %q (convs=%v)", i, conv, fr.convs)
+		}
+	}
+	if accounts.IsInvalid("a1") {
+		t.Fatal("healthy account marked invalid after short 429 retry")
 	}
 	// Short 429 must not mark the account limited.
 	if until := accounts.LimitedUntil("a1"); until > time.Now().Unix() {

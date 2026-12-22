@@ -160,40 +160,41 @@ func TestAuxiliaryReuseAndSessionProtection(t *testing.T) {
 	}
 }
 
-// A 429 after conversation creation saves the orphan; the next
-// fresh conversation on that account reuses it instead of creating
-// another empty chat.
-func TestOrphanReuseAfter429(t *testing.T) {
+// Regression (2026-12-22): a 429 on the first send of an
+// inline-created conversation must not save/reuse that id later.
+// Claude may never have created the chat; continuing it 404s.
+func TestFailedInlineConversationNotReusedAfter429(t *testing.T) {
 	setupHome(t, "a1", "a2")
 	fr := &fakeRunner{limited: map[string]bool{"a1": true}, reply: "ok"}
 	srv, logs := logServer(fr)
 
 	postSession(t, srv, "s1", `{"messages":[{"role":"user","content":"hi"}]}`)
 	all := logs.String()
-	for _, want := range []string{
-		"event=conv_orphan_saved", "kind=short_429_failover",
-		"failover=true",
-	} {
+	for _, want := range []string{"kind=short_429_failover", "failover=true"} {
 		if !strings.Contains(all, want) {
 			t.Fatalf("log missing %q:\n%s", want, all)
 		}
 	}
+	if strings.Contains(all, "conv_orphan_saved") {
+		t.Fatalf("failed inline conversation was saved for reuse:\n%s", all)
+	}
 	createsBefore := strings.Count(all, "event=conv_create")
 
-	// Account frees up; a new session picks a1 (least recently
-	// used) and must reuse the orphan conversation.
 	fr.limited["a1"] = false
 	accounts.ClearLimited("a1")
 	postSession(t, srv, "s2", `{"messages":[{"role":"user","content":"hello"}]}`)
-	if got := fr.convs[len(fr.convs)-1]; got != "conv-a1" {
-		t.Fatalf("orphan not reused, conv = %q (calls %v)", got, fr.convs)
+	if got := fr.convs[len(fr.convs)-1]; got != "" {
+		t.Fatalf("failed inline conversation reused, conv = %q (calls %v)", got, fr.convs)
 	}
 	all = logs.String()
-	if !strings.Contains(all, "reason=orphan_reuse") {
-		t.Fatalf("orphan reuse not logged:\n%s", all)
+	if strings.Contains(all, "reason=orphan_reuse") {
+		t.Fatalf("orphan reuse logged:\n%s", all)
 	}
-	if got := strings.Count(all, "event=conv_create"); got != createsBefore {
-		t.Fatalf("new chat created despite orphan: %d -> %d", createsBefore, got)
+	if got := strings.Count(all, "event=conv_create"); got != createsBefore+1 {
+		t.Fatalf("fresh chat not created: %d -> %d", createsBefore, got)
+	}
+	if accounts.IsInvalid("a1") {
+		t.Fatal("healthy account marked invalid")
 	}
 }
 

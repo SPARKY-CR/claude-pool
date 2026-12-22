@@ -174,11 +174,8 @@ func (s *Server) loadSessionsLocked() {
 			s.auxConvs[account] = conv
 		}
 	}
-	for account, conv := range stored.Orphans {
-		if conv != "" {
-			s.orphanConvs[account] = conv
-		}
-	}
+	// Legacy orphan ids are deliberately dropped: an inline-created
+	// conversation whose first send failed may not exist server-side.
 }
 
 // saveSessionsLocked persists the map chmod 600 with TTL/cap pruning.

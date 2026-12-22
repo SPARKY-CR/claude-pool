@@ -11,6 +11,7 @@ import (
 
 	"claude/internal/accounts"
 	"claude/internal/health"
+	"claude/internal/transport"
 )
 
 func TestAccountsEndpointAuthAndStatuses(t *testing.T) {
@@ -123,5 +124,17 @@ func TestAllInvalidClearError(t *testing.T) {
 		`{"messages":[{"role":"user","content":"hi"}]}`, "test-key")
 	if rec.Code != 401 || !strings.Contains(rec.Body.String(), "invalid or expired") {
 		t.Fatalf("all invalid: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// Regression (2026-12-22): a completion 404 means the conversation
+// is gone, not that the account cookie died.
+func TestCompletion404DoesNotBenchAccount(t *testing.T) {
+	setupHome(t, "a1")
+	srv := testServer(&fakeRunner{reply: "hi"})
+	srv.noteAccountOutcome(&reqLogInfo{}, "a1",
+		&transport.Error{Status: 404, Msg: "conversation not found"})
+	if accounts.IsInvalid("a1") {
+		t.Fatal("completion 404 marked healthy account invalid")
 	}
 }

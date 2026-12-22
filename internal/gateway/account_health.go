@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"time"
 
@@ -192,6 +193,13 @@ func (s *Server) noteAccountOutcome(info *reqLogInfo, account string, err error)
 				"account", account, "from", prev, "to", accounts.HealthOK,
 				"reason", "completion_succeeded")
 		}
+		return
+	}
+	// A completion 404 means the conversation is gone, not that the
+	// account cookie is invalid. Health probes classify their own
+	// read-only 404s separately.
+	var te *transport.Error
+	if errors.As(err, &te) && te.Status == 404 {
 		return
 	}
 	status, reason := health.Classify(err)

@@ -27,7 +27,7 @@ import (
 // pool_decision (account chosen + why, limited accounts skipped),
 // upstream (per attempt: mode, conversation reason, status,
 // sanitized error, timing), rate_limit (429 kind + reset source),
-// conv_create / conv_reuse / conv_orphan_saved (why a web chat was
+// conv_create / conv_reuse (why a web chat was
 // created or reused), session (affinity outcome), startup.
 //
 // Never logged: content, prompts, cookies, keys, tokens, raw

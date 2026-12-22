@@ -360,6 +360,8 @@ type Pacer struct {
 
 	mu      sync.Mutex
 	last    map[string]time.Time // last reserved send slot per account
+	success map[string]time.Time // last successful send per bucket
+	limited map[string]time.Time // last 429 observation (dedupe retries)
 	spacing map[string]time.Duration
 	streak  map[string]int
 }
@@ -418,6 +420,8 @@ func (p *Pacer) sleep(ctx context.Context, d time.Duration) error {
 func (p *Pacer) initLocked() {
 	if p.last == nil {
 		p.last = map[string]time.Time{}
+		p.success = map[string]time.Time{}
+		p.limited = map[string]time.Time{}
 		p.spacing = map[string]time.Duration{}
 		p.streak = map[string]int{}
 	}
@@ -476,8 +480,12 @@ func (p *Pacer) Wait(ctx context.Context, account string) (time.Duration, error)
 	}
 	now := p.now()
 	slot := now
-	if last, ok := p.last[account]; ok {
-		if earliest := last.Add(spacing); earliest.After(now) {
+	base, ok := p.success[account]
+	if !ok {
+		base, ok = p.last[account]
+	}
+	if ok {
+		if earliest := base.Add(spacing); earliest.After(now) {
 			slot = earliest
 		}
 	}
@@ -499,12 +507,19 @@ func (p *Pacer) MarkSent(account string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.initLocked()
-	p.last[account] = p.now()
+	// Deliberately do not move the pacing base: a 429 retry that
+	// already waited its backoff must not stack a fresh spacing
+	// wait on the next request. Observe(success) moves the base.
+	_ = account
 }
 
 // Observe feeds one attempt outcome back into the spacing.
-// rate_limited widens (x1.5 + 3s, capped); every 3 consecutive
-// successes relaxes by 40% toward the floor.
+// A 429 widens gently (x1.25 + 2s, capped) and is deduplicated
+// for 20s so in-gateway retries of one request cannot explode
+// the spacing. When the gap since the last success is known and
+// larger, spacing learns that real window. Every success relaxes
+// spacing by 30% toward the floor (browser-shaped successes are
+// the ground truth) and moves the pacing base.
 func (p *Pacer) Observe(account, outcome string) {
 	if p == nil || !p.Enabled {
 		return
@@ -516,25 +531,33 @@ func (p *Pacer) Observe(account, outcome string) {
 	if s, ok := p.spacing[account]; ok {
 		cur = s
 	}
+	now := p.now()
 	switch outcome {
 	case "rate_limited":
+		if last, ok := p.limited[account]; ok && now.Sub(last) < 20*time.Second {
+			return
+		}
+		p.limited[account] = now
 		p.streak[account] = 0
-		next := cur*3/2 + 3*time.Second
+		next := cur*5/4 + 2*time.Second
+		if succ, ok := p.success[account]; ok {
+			if gap := now.Sub(succ); gap > next && gap <= 90*time.Second {
+				next = gap + 5*time.Second
+			}
+		}
 		if next > p.Max {
 			next = p.Max
 		}
 		p.spacing[account] = next
 	case "success":
+		p.success[account] = now
+		p.last[account] = now
+		delete(p.limited, account)
 		p.streak[account]++
-		if p.streak[account] >= 3 {
-			p.streak[account] = 0
-			next := time.Duration(float64(cur) * 0.6)
-			if next < p.Min {
-				next = p.Min
-			}
-			p.spacing[account] = next
-		} else if _, ok := p.spacing[account]; !ok {
-			p.spacing[account] = cur
+		next := time.Duration(float64(cur) * 0.7)
+		if next < p.Min {
+			next = p.Min
 		}
+		p.spacing[account] = next
 	}
 }

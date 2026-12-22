@@ -51,7 +51,7 @@ func retryBackoffs() []time.Duration {
 			return out
 		}
 	}
-	return []time.Duration{5 * time.Second, 15 * time.Second, 45 * time.Second}
+	return []time.Duration{3 * time.Second, 10 * time.Second, 30 * time.Second, 45 * time.Second}
 }
 
 // retryAfterSeconds parses a Retry-After header value (seconds or

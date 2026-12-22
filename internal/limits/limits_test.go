@@ -90,8 +90,8 @@ func TestPacerAdaptiveSpacing(t *testing.T) {
 		t.Fatalf("initial spacing %v", got)
 	}
 	p.Observe("a1", "rate_limited")
-	if got := p.Spacing("a1"); got != 33*time.Second {
-		t.Fatalf("after 429 spacing %v want 33s", got)
+	if got := p.Spacing("a1"); got != 27*time.Second {
+		t.Fatalf("after 429 spacing %v want 27s", got)
 	}
 	// Sustained success relaxes slowly, never below floor.
 	for i := 0; i < 200; i++ {
@@ -100,8 +100,10 @@ func TestPacerAdaptiveSpacing(t *testing.T) {
 	if got := p.Spacing("a1"); got != 8*time.Second {
 		t.Fatalf("relaxed spacing %v want floor 8s", got)
 	}
-	// Repeated 429 caps at Max.
-	for i := 0; i < 20; i++ {
+	// Repeated 429 caps at Max (advance clock past dedupe window).
+	now := time.Unix(1700000000, 0)
+	p.Now = func() time.Time { now = now.Add(30 * time.Second); return now }
+	for i := 0; i < 40; i++ {
 		p.Observe("a1", "rate_limited")
 	}
 	if got := p.Spacing("a1"); got != 300*time.Second {
@@ -178,13 +180,34 @@ func TestPacerDefaultsLowAndRelaxesFast(t *testing.T) {
 		t.Fatalf("defaults initial=%v min=%v", p.Initial, p.Min)
 	}
 	p.Observe("a|sonnet", "rate_limited")
-	if got := p.Spacing("a|sonnet"); got != 7500*time.Millisecond {
-		t.Fatalf("fresh 429 spacing %v want 7.5s", got)
+	if got := p.Spacing("a|sonnet"); got != 5750*time.Millisecond {
+		t.Fatalf("fresh 429 spacing %v want 5.75s", got)
 	}
 	for i := 0; i < 3; i++ {
 		p.Observe("a|sonnet", "success")
 	}
-	if got := p.Spacing("a|sonnet"); got != 4500*time.Millisecond {
-		t.Fatalf("relaxed spacing %v want 4.5s", got)
+	if got := p.Spacing("a|sonnet"); got != 1972249999 {
+		t.Fatalf("relaxed spacing %v want ~2s", got)
+	}
+}
+
+func TestPacerRetry429DoesNotExplodeSpacing(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	p := &Pacer{Initial: 3 * time.Second, Min: time.Second, Max: 120 * time.Second, Enabled: true,
+		Now: func() time.Time { return now },
+		Sleep: func(ctx context.Context, d time.Duration) error { now = now.Add(d); return nil }}
+	p.Observe("a|sonnet", "success")
+	now = now.Add(2 * time.Second)
+	for i := 0; i < 4; i++ { // in-gateway retries of one request
+		p.Observe("a|sonnet", "rate_limited")
+		now = now.Add(3 * time.Second)
+	}
+	if got := p.Spacing("a|sonnet"); got > 10*time.Second {
+		t.Fatalf("retry 429s exploded spacing to %v", got)
+	}
+	// Long after last success, no pacing wait stacks on top.
+	now = now.Add(2 * time.Minute)
+	if w, _ := p.Wait(context.Background(), "a|sonnet"); w != 0 {
+		t.Fatalf("stale spacing wait %v", w)
 	}
 }

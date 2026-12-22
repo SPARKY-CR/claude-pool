@@ -67,7 +67,9 @@ main() {
   tar -xzf "$tmp/$archive" -C "$tmp"
   local stage="$tmp/claude-pool-${version}-${target}"
 
-  if [ -n "${PREFIX:-}" ] && [ -d "${PREFIX}/bin" ]; then
+  if [ -n "${INSTALL_DIR:-}" ]; then
+    install_dir="${INSTALL_DIR}"   # explicit override, e.g. ~/claude-pool
+  elif [ -n "${PREFIX:-}" ] && [ -d "${PREFIX}/bin" ]; then
     install_dir="${PREFIX}/bin"   # Termux
   else
     install_dir="${HOME}/.local/bin"

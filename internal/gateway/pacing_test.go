@@ -120,3 +120,46 @@ func TestRetryAfterParsing(t *testing.T) {
 		t.Fatal("short classification")
 	}
 }
+
+func TestToolRoundRewriteStillDeltas(t *testing.T) {
+	setupHome(t, "a1")
+	fr := &fakeRunner{reply: "ok"}
+	srv := testServer(fr)
+	hdr := map[string]string{"X-Session-Id": "sess-1"}
+	postH := func(body string) int {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer test-key")
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec.Code
+	}
+	first := `{"messages":[
+		{"role":"system","content":"You are Hermes. Date: 2026-12-22 03:00:00 Session: 11111111-2222-3333-4444-555555555555"},
+		{"role":"user","content":"search google"}]}`
+	if code := postH(first); code != 200 {
+		t.Fatalf("first %d", code)
+	}
+	// Tool round: system timestamp/session changed, reminder turn
+	// inserted, assistant echo + tool result appended.
+	second := `{"messages":[
+		{"role":"system","content":"You are Hermes. Date: 2026-12-22 03:05:00 Session: 99999999-8888-7777-6666-555555555555"},
+		{"role":"user","content":"search google"},
+		{"role":"assistant","content":"ok"},
+		{"role":"user","content":"<system-reminder>be brief</system-reminder>"},
+		{"role":"user","content":"now summarize"}]}`
+	if code := postH(second); code != 200 {
+		t.Fatalf("second %d", code)
+	}
+	if len(fr.convs) != 2 || fr.convs[1] == "" {
+		t.Fatalf("tool round forked to new chat: convs=%v prompts=%v", fr.convs, fr.prompts)
+	}
+	if strings.Contains(fr.prompts[1], "search google") && strings.Contains(fr.prompts[1], "User: search") {
+		t.Fatalf("delta resent history: %q", fr.prompts[1])
+	}
+	if !strings.Contains(fr.prompts[1], "now summarize") {
+		t.Fatalf("delta missing new turn: %q", fr.prompts[1])
+	}
+}

@@ -25,7 +25,13 @@ import (
 
 // Record is one upstream attempt. No content, no cookie/key, no
 // conversation or organization id: Session is a short hash only.
+// TelemetryVersion marks records measured with browser-shaped
+// requests. Older records (version 0) were measured before that
+// fix and produced misleading 429 spacing; Infer ignores them.
+const TelemetryVersion = 2
+
 type Record struct {
+	Version       int     `json:"v,omitempty"`
 	TS            int64   `json:"ts"` // unix milliseconds, attempt start
 	Account       string  `json:"account"`
 	Model         string  `json:"model,omitempty"`
@@ -125,9 +131,10 @@ func (s *Store) Append(rec Record) {
 	defer s.mu.Unlock()
 	_ = config.WithFileLock(s.Path, func() error {
 		records := s.loadLocked()
+		rec.Version = TelemetryVersion
 		rec.IntervalSec = -1
 		for i := len(records) - 1; i >= 0; i-- {
-			if records[i].Account == rec.Account && familyOf(records[i].Model) == familyOf(rec.Model) {
+			if records[i].Version >= TelemetryVersion && records[i].Account == rec.Account && familyOf(records[i].Model) == familyOf(rec.Model) {
 				rec.IntervalSec = float64(rec.TS-records[i].TS) / 1000
 				break
 			}
@@ -217,6 +224,9 @@ func Infer(records []Record, account string) Stats {
 	}
 	seenRetry := map[int64]bool{}
 	for _, r := range records {
+		if r.Version < TelemetryVersion {
+			continue // pre-browser-shape measurement; stale
+		}
 		if account != "" && r.Account != account {
 			continue
 		}
@@ -340,9 +350,9 @@ func BuildReport(records []Record, spacing map[string]float64) Report {
 // wait for their slot) instead of failing. Spacing adapts: a 429
 // widens it, sustained success relaxes it slowly toward the floor.
 type Pacer struct {
-	Initial time.Duration // first spacing (default 20s: success then 429 at 18s)
-	Min     time.Duration // floor when relaxing (default 8s)
-	Max     time.Duration // ceiling after repeated 429s (default 300s)
+	Initial time.Duration // first spacing (default 3s, browser-shaped requests)
+	Min     time.Duration // floor when relaxing (default 1s)
+	Max     time.Duration // ceiling after repeated 429s (default 120s)
 	Enabled bool
 
 	Now   func() time.Time
@@ -374,9 +384,9 @@ func NewPacer() *Pacer {
 		}
 	}
 	return &Pacer{
-		Initial: configSeconds("CLAUDE_PACING_INITIAL_SECONDS", "pacing_initial_seconds", 20),
-		Min:     configSeconds("CLAUDE_PACING_MIN_SECONDS", "pacing_min_seconds", 8),
-		Max:     configSeconds("CLAUDE_PACING_MAX_SECONDS", "pacing_max_seconds", 300),
+		Initial: configSeconds("CLAUDE_PACING_INITIAL_SECONDS", "pacing_initial_seconds", 3),
+		Min:     configSeconds("CLAUDE_PACING_MIN_SECONDS", "pacing_min_seconds", 1),
+		Max:     configSeconds("CLAUDE_PACING_MAX_SECONDS", "pacing_max_seconds", 120),
 		Enabled: enabled,
 	}
 }
@@ -412,13 +422,13 @@ func (p *Pacer) initLocked() {
 		p.streak = map[string]int{}
 	}
 	if p.Initial <= 0 {
-		p.Initial = 20 * time.Second
+		p.Initial = 3 * time.Second
 	}
 	if p.Min <= 0 {
-		p.Min = 8 * time.Second
+		p.Min = 1 * time.Second
 	}
 	if p.Max < p.Initial {
-		p.Max = 300 * time.Second
+		p.Max = 120 * time.Second
 	}
 }
 
@@ -480,9 +490,21 @@ func (p *Pacer) Wait(ctx context.Context, account string) (time.Duration, error)
 	return wait, nil
 }
 
+// MarkSent records a send that already waited elsewhere (429
+// retry backoff), so pacing does not add a second wait on top.
+func (p *Pacer) MarkSent(account string) {
+	if p == nil || !p.Enabled {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.initLocked()
+	p.last[account] = p.now()
+}
+
 // Observe feeds one attempt outcome back into the spacing.
-// rate_limited widens (x1.5 + 10s, capped); every 5 consecutive
-// successes relaxes by 15% toward the floor.
+// rate_limited widens (x1.5 + 3s, capped); every 3 consecutive
+// successes relaxes by 40% toward the floor.
 func (p *Pacer) Observe(account, outcome string) {
 	if p == nil || !p.Enabled {
 		return
@@ -497,16 +519,16 @@ func (p *Pacer) Observe(account, outcome string) {
 	switch outcome {
 	case "rate_limited":
 		p.streak[account] = 0
-		next := cur*3/2 + 10*time.Second
+		next := cur*3/2 + 3*time.Second
 		if next > p.Max {
 			next = p.Max
 		}
 		p.spacing[account] = next
 	case "success":
 		p.streak[account]++
-		if p.streak[account] >= 5 {
+		if p.streak[account] >= 3 {
 			p.streak[account] = 0
-			next := time.Duration(float64(cur) * 0.85)
+			next := time.Duration(float64(cur) * 0.6)
 			if next < p.Min {
 				next = p.Min
 			}

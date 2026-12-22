@@ -30,7 +30,7 @@ for target in "${TARGETS[@]}"; do
   CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
     go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
     -o "$stage/$bin" ./cmd/claude
-  cp impersonate_proxy.py sync_hermes_models.py claude-gateway-watchdog.sh \
+  cp impersonate_proxy.py sync_hermes_models.py claude-gateway-watchdog.sh install.sh \
      README.md LICENSE SECURITY.md "$stage/"
   if [ "$goos" = "windows" ]; then
     (cd "$OUT" && zip -qr "$name.zip" "$name")

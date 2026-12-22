@@ -1,11 +1,13 @@
 package gateway
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -58,7 +60,51 @@ func hashOf(parts ...string) string {
 	return hex.EncodeToString(h.Sum(nil))[:32]
 }
 
+var (
+	reminderRe  = regexp.MustCompile(`(?s)<system-reminder>.*?</system-reminder>`)
+	timestampRe = regexp.MustCompile(`\b\d{4}-\d{2}-\d{2}[T ][0-9:]{5,8}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b|\b\d{4}-\d{2}-\d{2}\b|\b\d{2}:\d{2}(?::\d{2})?\b`)
+	uuidRe      = regexp.MustCompile(`\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`)
+)
+
+// canonicalText strips volatile agent injections (system reminders,
+// timestamps, session uuids) and whitespace differences so the same
+// history hashes the same across tool rounds.
+func canonicalText(text string) string {
+	text = reminderRe.ReplaceAllString(text, " ")
+	text = timestampRe.ReplaceAllString(text, " <time> ")
+	text = uuidRe.ReplaceAllString(text, " <id> ")
+	return strings.Join(strings.Fields(text), " ")
+}
+
+func canonicalJSON(raw string) string {
+	var v any
+	if json.Unmarshal([]byte(raw), &v) != nil {
+		return strings.Join(strings.Fields(raw), " ")
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return raw
+	}
+	return string(bytes.TrimSpace(b))
+}
+
+// turnHash is canonical: tool call ids (gateway-generated, agent may
+// reassign) and argument formatting do not affect it.
 func turnHash(t Turn) string {
+	var calls strings.Builder
+	for _, c := range t.Calls {
+		calls.WriteString(c.Name + "|" + canonicalJSON(c.Arguments) + ";")
+	}
+	errFlag := ""
+	if t.CallErr {
+		errFlag = "err"
+	}
+	return hashOf(t.Role, canonicalText(t.Text), calls.String(), errFlag)
+}
+
+// legacyTurnHash is the pre-canonical hash, matched so sessions
+// stored by older binaries still delta instead of forking once.
+func legacyTurnHash(t Turn) string {
 	var calls strings.Builder
 	for _, c := range t.Calls {
 		calls.WriteString(c.ID + "|" + c.Name + "|" + c.Arguments + ";")
@@ -69,6 +115,8 @@ func turnHash(t Turn) string {
 	}
 	return hashOf(t.Role, t.Text, calls.String(), t.CallID, errFlag)
 }
+
+func systemHash(system string) string { return hashOf(canonicalText(system)) }
 
 func turnHashes(turns []Turn) []string {
 	out := make([]string, len(turns))
@@ -167,45 +215,114 @@ func (s *Server) saveSessionsLocked() {
 	})
 }
 
-// findSessionLocked locates the stored session this request continues.
-// With an explicit session header the key is direct; otherwise the
-// session whose stored turn hashes are the longest prefix of the
-// current history (same system) wins. Returns nil for a fresh or
-// forked conversation. Caller holds s.mu.
-func (s *Server) findSessionLocked(req gwRequest, hashes []string) *gwSession {
+// sessionMatch is a tolerant continuation match.
+type sessionMatch struct {
+	sess       *gwSession
+	deltaStart int    // index into req.Turns where new turns begin
+	matched    int    // stored turns matched
+	reason     string // exact|tolerant|system_changed|history_rewritten|no_stored|delta_empty
+}
+
+// matchSessionLocked locates the stored session this request
+// continues. Matching is tolerant to agent history rewrites across
+// tool rounds: inserted reminder turns, volatile system text
+// (timestamps/session ids), reassigned tool call ids, and a
+// minority of rewritten stored turns still delta-reuse the web
+// conversation instead of forking to a full new chat. Caller
+// holds s.mu.
+func (s *Server) matchSessionLocked(req gwRequest) sessionMatch {
 	s.loadSessionsLocked()
-	sysHash := hashOf(req.System)
-	matches := func(sess *gwSession) bool {
-		if sess == nil || sess.SystemHash != sysHash || sess.ConvID == "" {
-			return false
+	type cand struct {
+		sess *gwSession
+	}
+	var candidates []*gwSession
+	if req.SessionID != "" {
+		if sess := s.sessions[sessionKey(req.SessionID)]; sess != nil {
+			candidates = append(candidates, sess)
 		}
-		if len(sess.TurnHashes) == 0 || len(sess.TurnHashes) >= len(hashes) {
-			return false
+	} else {
+		for _, sess := range s.sessions {
+			candidates = append(candidates, sess)
 		}
-		for i, h := range sess.TurnHashes {
-			if hashes[i] != h {
-				return false
+	}
+	if len(candidates) == 0 {
+		return sessionMatch{reason: "no_stored"}
+	}
+	// Canonical + legacy hashes per current turn; empty canonical
+	// turns (pure reminders) are skipped for matching.
+	type ht struct{ canon, legacy string }
+	var cur []ht
+	var curIdx []int
+	for i, t := range req.Turns {
+		if canonicalText(t.Text) == "" && len(t.Calls) == 0 {
+			continue
+		}
+		cur = append(cur, ht{turnHash(t), legacyTurnHash(t)})
+		curIdx = append(curIdx, i)
+	}
+	best := sessionMatch{reason: "history_rewritten"}
+	for _, sess := range candidates {
+		if sess == nil || sess.ConvID == "" || len(sess.TurnHashes) == 0 {
+			continue
+		}
+		// Greedy subsequence alignment of stored hashes in current.
+		matched, lastPos := 0, -1
+		pos := 0
+		for _, sh := range sess.TurnHashes {
+			found := -1
+			for j := pos; j < len(cur); j++ {
+				if cur[j].canon == sh || cur[j].legacy == sh {
+					found = j
+					break
+				}
 			}
+			if found >= 0 {
+				matched++
+				lastPos = found
+				pos = found + 1
+			}
+		}
+		if matched == 0 {
+			continue
+		}
+		// Require most of the stored history to survive; a
+		// genuinely different conversation must fork.
+		if matched*5 < len(sess.TurnHashes)*4 {
+			continue
+		}
+		deltaStart := len(req.Turns)
+		if lastPos+1 < len(curIdx) {
+			deltaStart = curIdx[lastPos+1]
 		}
 		// Delta must carry something new for the model.
-		for _, t := range req.Turns[len(sess.TurnHashes):] {
-			if t.Role == "user" || t.Role == "tool" {
-				return true
+		hasNew := false
+		for _, t := range req.Turns[deltaStart:] {
+			if (t.Role == "user" || t.Role == "tool") && canonicalText(t.Text) != "" {
+				hasNew = true
 			}
 		}
-		return false
-	}
-	if req.SessionID != "" {
-		if sess := s.sessions[sessionKey(req.SessionID)]; matches(sess) {
-			return sess
+		if !hasNew {
+			if best.sess == nil {
+				best = sessionMatch{sess: sess, deltaStart: deltaStart, matched: matched, reason: "delta_empty"}
+			}
+			continue
 		}
-		return nil
-	}
-	var best *gwSession
-	for _, sess := range s.sessions {
-		if matches(sess) && (best == nil || len(sess.TurnHashes) > len(best.TurnHashes)) {
-			best = sess
+		reason := "tolerant"
+		if matched == len(sess.TurnHashes) && lastPos == matched-1 {
+			reason = "exact"
 		}
+		if sess.SystemHash != systemHash(req.System) && sess.SystemHash != hashOf(req.System) {
+			reason = "system_changed"
+		}
+		m := sessionMatch{sess: sess, deltaStart: deltaStart, matched: matched, reason: reason}
+		if best.sess == nil || best.reason == "delta_empty" || m.matched > best.matched {
+			best = m
+		}
+	}
+	if best.reason == "delta_empty" {
+		// Nothing new: treat as fork/new so caller does not
+		// send an empty delta, but keep the reason for logs.
+		return sessionMatch{matched: best.matched, reason: "delta_empty"}
 	}
 	return best
 }
@@ -252,7 +369,7 @@ func (s *Server) storeSessionLocked(req gwRequest, account, convID string, res R
 		Account:         account,
 		ConvID:          convID,
 		Convs:           convs,
-		SystemHash:      hashOf(req.System),
+		SystemHash:      systemHash(req.System),
 		ToolsHash:       toolsHash(req.Tools),
 		TurnHashes:      turnHashes(turns),
 		EstTokens:       estTokens,

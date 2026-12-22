@@ -10,7 +10,26 @@ through a local transcript, semantic summaries and Claude Projects.
 > owner's direction. Uses unofficial claude.ai web endpoints; they
 > may change at any time. See SECURITY.md.
 
-## Install (prebuilt binary, no Go needed)
+## Install (one line, Linux / Termux / macOS)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/SPARKY-CR/claude-pool/main/install.sh | bash
+```
+
+Detects your OS/architecture, downloads the latest release binary
+plus the sidecar, verifies the checksum, and installs to
+`~/.local/bin` (Termux: `$PREFIX/bin`). Then:
+
+```sh
+claude setup    # add an account (sessionKey, hidden paste)
+claude serve    # local API gateway on 127.0.0.1:8787
+```
+
+Windows: download `claude-pool-<ver>-windows-amd64.zip` from the
+GitHub Releases page, verify it against `SHA256SUMS.txt`, unzip, and
+run `claude.exe setup` then `claude.exe serve` in PowerShell.
+
+## Install (manual archive, no Go needed)
 
 Download the archive for your platform from the GitHub Releases page,
 verify it against `SHA256SUMS.txt`, unpack, and run:

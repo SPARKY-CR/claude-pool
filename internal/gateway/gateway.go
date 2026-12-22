@@ -374,18 +374,18 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 	if info.modelSent == "" {
 		info.modelSent = "default"
 	}
-	hashes := turnHashes(req.Turns)
 	// Short bookkeeping section: snapshot the stored session (the
 	// stored object is never mutated in place, and the copy keeps
 	// this completion stable while other sessions store theirs)
 	// and resolve retrieval. No network calls under s.mu.
 	s.mu.Lock()
+	match := s.matchSessionLocked(req)
 	var sess *gwSession
-	if found := s.findSessionLocked(req, hashes); found != nil {
-		cp := *found
-		if found.Convs != nil {
-			cp.Convs = make(map[string]string, len(found.Convs))
-			for a, c := range found.Convs {
+	if match.sess != nil {
+		cp := *match.sess
+		if match.sess.Convs != nil {
+			cp.Convs = make(map[string]string, len(match.sess.Convs))
+			for a, c := range match.sess.Convs {
 				cp.Convs[a] = c
 			}
 		}
@@ -394,8 +394,8 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 	hadStored := s.sessions[sessionStoreKey(req)] != nil
 	var delta, prior []Turn
 	if sess != nil {
-		prior = req.Turns[:len(sess.TurnHashes)]
-		delta = req.Turns[len(sess.TurnHashes):]
+		prior = req.Turns[:match.deltaStart]
+		delta = req.Turns[match.deltaStart:]
 	}
 	rotate := s.shouldRotate(sess, prior, delta)
 	// Retrieval of rotated-out detail for a referencing message.
@@ -419,6 +419,8 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 	}
 	s.logEvent(info, "session",
 		"outcome", outcomeKind,
+		"match_reason", match.reason,
+		"matched_turns", match.matched,
 		"turns", len(req.Turns),
 		"delta_turns", len(delta),
 		"model_requested", info.modelRequested,
@@ -686,6 +688,10 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 		case "delta":
 			prompt = injectRetrieval(buildDeltaPrompt(req.Tools, req.ToolChoice,
 				toolsHash(req.Tools) != sess.ToolsHash, delta), retrievalBlock)
+			if match.reason == "system_changed" && strings.TrimSpace(req.System) != "" {
+				prompt = "[System instructions updated. Use these from now on.]\n" +
+					strings.TrimSpace(req.System) + "\n\n" + prompt
+			}
 		case "recap":
 			if headless {
 				prompt = injectRetrieval(buildRecapPromptHead(choiceLine(req.ToolChoice), prior, delta), retrievalBlock)
@@ -713,8 +719,14 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 		var runErr error
 		streamed := false
 		for retry := 0; ; retry++ {
-			if err := s.paceWait(ctx, info, account, webModel); err != nil {
-				return outcome{}, err
+			if retry == 0 {
+				if err := s.paceWait(ctx, info, account, webModel); err != nil {
+					return outcome{}, err
+				}
+			} else if s.Pacer != nil {
+				// Retry backoff already waited; do not stack a
+				// pacing wait on top of it.
+				s.Pacer.MarkSent(paceKey(account, webModel))
 			}
 			attemptStart := time.Now()
 			streamed = false

@@ -10,7 +10,8 @@ import (
 
 func rec(account, outcome string, interval float64, tokens int) Record {
 	return Record{
-		TS: 1700000000000, Account: account, Mode: "delta",
+		Version: TelemetryVersion,
+		TS:      1700000000000, Account: account, Mode: "delta",
 		Outcome: outcome, IntervalSec: interval, InputTokens: tokens,
 		RetryAfterSec: -1, FirstTokenMs: -1,
 	}
@@ -89,8 +90,8 @@ func TestPacerAdaptiveSpacing(t *testing.T) {
 		t.Fatalf("initial spacing %v", got)
 	}
 	p.Observe("a1", "rate_limited")
-	if got := p.Spacing("a1"); got != 40*time.Second {
-		t.Fatalf("after 429 spacing %v want 40s", got)
+	if got := p.Spacing("a1"); got != 33*time.Second {
+		t.Fatalf("after 429 spacing %v want 33s", got)
 	}
 	// Sustained success relaxes slowly, never below floor.
 	for i := 0; i < 200; i++ {
@@ -159,5 +160,31 @@ func TestPacerPerModelBucketKeys(t *testing.T) {
 	p.Observe("test|sonnet", "rate_limited")
 	if p.Spacing("test|haiku") != 20*time.Second {
 		t.Fatal("sonnet 429 widened haiku spacing")
+	}
+}
+
+func TestInferIgnoresPreBrowserShapeRecords(t *testing.T) {
+	old := rec("a1", "rate_limited", 139, 100)
+	old.Version = 0
+	st := Infer([]Record{old, rec("a1", "success", 3, 100)}, "a1")
+	if st.Samples != 1 || st.RateLimited != 0 || st.RecommendedSpacing != 3 {
+		t.Fatalf("stale telemetry leaked: %+v", st)
+	}
+}
+
+func TestPacerDefaultsLowAndRelaxesFast(t *testing.T) {
+	p := NewPacer()
+	if p.Initial != 3*time.Second || p.Min != 1*time.Second {
+		t.Fatalf("defaults initial=%v min=%v", p.Initial, p.Min)
+	}
+	p.Observe("a|sonnet", "rate_limited")
+	if got := p.Spacing("a|sonnet"); got != 7500*time.Millisecond {
+		t.Fatalf("fresh 429 spacing %v want 7.5s", got)
+	}
+	for i := 0; i < 3; i++ {
+		p.Observe("a|sonnet", "success")
+	}
+	if got := p.Spacing("a|sonnet"); got != 4500*time.Millisecond {
+		t.Fatalf("relaxed spacing %v want 4.5s", got)
 	}
 }

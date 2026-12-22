@@ -513,6 +513,23 @@ func (p *Pacer) MarkSent(account string) {
 	_ = account
 }
 
+// ObserveSized is Observe plus prompt-size learning: a large
+// agent prompt (Claude Code header ~19k chars) earns a minute of
+// spacing before the next send on that bucket, measured live
+// 2026-12-22 where the immediate second send always 429ed.
+func (p *Pacer) ObserveSized(account, outcome string, promptChars int) {
+	p.Observe(account, outcome)
+	if p == nil || !p.Enabled || outcome != "success" || promptChars < 10000 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.initLocked()
+	if p.spacing[account] < 60*time.Second {
+		p.spacing[account] = 60 * time.Second
+	}
+}
+
 // Observe feeds one attempt outcome back into the spacing.
 // A 429 widens gently (x1.25 + 2s, capped) and is deduplicated
 // for 20s so in-gateway retries of one request cannot explode
@@ -558,6 +575,7 @@ func (p *Pacer) Observe(account, outcome string) {
 		p.spacing[account] = next
 	case "success":
 		p.success[account] = now
+		_ = cur
 		p.last[account] = now
 		delete(p.limited, account)
 		p.streak[account]++

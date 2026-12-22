@@ -130,7 +130,7 @@ func (s *Server) recordAttempt(account, model, mode, session string,
 		}
 	}
 	if s.Pacer != nil {
-		s.Pacer.Observe(paceKey(account, model), outcome)
+		s.Pacer.ObserveSized(paceKey(account, model), outcome, len([]rune(prompt)))
 	}
 	if s.Telemetry == nil {
 		return

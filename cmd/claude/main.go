@@ -111,6 +111,13 @@ func main() {
 		}
 		return
 	}
+	if len(rest) > 0 && (rest[0] == "accounts" || rest[0] == "health") {
+		if err := commands.AccountsHealth(rest[1:], account, proxy); err != nil {
+			fmt.Fprintln(os.Stderr, "Error:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(rest) > 0 && rest[0] == "limits" {
 		if err := commands.Limits(); err != nil {
 			fmt.Fprintln(os.Stderr, "Error:", err)

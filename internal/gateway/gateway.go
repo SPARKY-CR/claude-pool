@@ -27,6 +27,7 @@ import (
 
 	"claude/internal/accounts"
 	"claude/internal/config"
+	"claude/internal/health"
 	"claude/internal/limits"
 	"claude/internal/transport"
 )
@@ -146,6 +147,12 @@ type Server struct {
 	// default on). projectCache maps account|headerHash -> project.
 	ProjectMode  *bool
 	projectCache map[string]projectCacheEntry
+	// HealthProbe overrides read-only account validation (tests);
+	// nil uses health.RealProbe through Proxy. healthCache is the
+	// last check picture served by deep /health without network.
+	HealthProbe health.Probe
+	healthMu    sync.Mutex
+	healthCache []health.Result
 }
 
 func New(apiKey, proxy string) *Server {
@@ -191,6 +198,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/messages", s.auth(s.handleMessages))
 	mux.HandleFunc("/v1/usage", s.auth(s.handleUsage))
 	mux.HandleFunc("/v1/limits", s.auth(s.handleLimits))
+	mux.HandleFunc("/v1/accounts", s.auth(s.handleAccounts))
 	mux.HandleFunc("/health", s.handleHealth)
 	return s.withRequestLog(mux)
 }
@@ -472,7 +480,7 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 			// Prefer a healthy account that already has an
 			// auxiliary conversation to reuse.
 			for _, cand := range pool.Order() {
-				if !tried[cand] && s.auxConvs[cand] != "" &&
+				if !tried[cand] && s.auxConvs[cand] != "" && !accounts.IsInvalid(cand) &&
 					accounts.LimitedUntil(cand) <= time.Now().Unix() {
 					account = cand
 					break
@@ -481,7 +489,7 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 			if account == "" {
 				account = pool.Pick(tried)
 			}
-		} else if sess != nil && !tried[sess.Account] &&
+		} else if sess != nil && !tried[sess.Account] && !accounts.IsInvalid(sess.Account) &&
 			accounts.LimitedUntil(sess.Account) <= time.Now().Unix() &&
 			(len(modelEnabled) == 0 || modelEnabled[sess.Account]) {
 			account, pickReason = sess.Account, "affinity"
@@ -528,12 +536,17 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 		if len(skipped) > 0 {
 			skippedField = strings.Join(skipped, ",")
 		}
+		skippedInvalidField := "-"
+		if inv := skippedInvalid(pool.Order(), tried, account); len(inv) > 0 {
+			skippedInvalidField = strings.Join(inv, ",")
+		}
 		s.logEvent(info, "pool_decision",
 			"account", account,
 			"reason", pickReason,
 			"attempt", attempt,
 			"failover", attempt > 1,
 			"skipped_limited", skippedField,
+			"skipped_invalid", skippedInvalidField,
 		)
 		if account == "" {
 			// Everything is limited or tried. Before answering
@@ -563,6 +576,32 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 					return s.officialOutcome(ctx, req, onText)
 				}
 				return outcome{}, authErr
+			}
+			// Every untried account benched as invalid is an
+			// auth problem, not a rate limit: say so plainly.
+			allInvalid := false
+			for _, cand := range pool.Order() {
+				if tried[cand] {
+					continue
+				}
+				if accounts.IsInvalid(cand) {
+					allInvalid = true
+				} else {
+					allInvalid = false
+					break
+				}
+			}
+			if allInvalid {
+				if s.officialReady() {
+					s.logEvent(info, "pool_decision",
+						"account", "official", "reason", "all_invalid",
+						"attempt", attempt)
+					return s.officialOutcome(ctx, req, onText)
+				}
+				return outcome{}, &transport.Error{
+					Status: 401,
+					Msg:    "All pooled accounts are invalid or expired. Run claude accounts, then claude setup --account <name> with a fresh sessionKey.",
+				}
 			}
 			name, reset := pool.EarliestReset()
 			source := "-"
@@ -803,6 +842,9 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 			}
 		}
 		if runErr != nil {
+			if !streamed {
+				s.noteAccountOutcome(info, account, runErr)
+			}
 			// A conversation created for this attempt whose send
 			// failed before any text is an orphan: remember it
 			// for reuse instead of leaving an empty chat behind
@@ -857,6 +899,7 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 			return outcome{}, runErr
 		}
 
+		s.noteAccountOutcome(info, account, nil)
 		// Validate tool output; one repair retry in the same
 		// conversation when malformed. With tools the handlers buffer,
 		// so neither the protocol nor the repair reaches the client.

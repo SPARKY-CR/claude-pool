@@ -190,8 +190,11 @@ func (s *Server) probeSidecar(ctx context.Context, base string) bool {
 // handleHealth is the deep liveness check used by the watchdog:
 // 200 {"status":"ok",...} when the gateway (and the sidecar, when
 // configured) can serve; 503 {"status":"degraded",...} when the
-// sidecar is configured but unreachable. No auth, no secrets: only
-// the sidecar state and the pooled account count.
+// sidecar is configured but unreachable. No auth, no secrets: the
+// sidecar state, pooled account count and the last known
+// per-account health summary (cached/persisted, no network here).
+// Account health alone never degrades the gateway: restarting
+// cannot fix a dead cookie, and the watchdog must not loop on it.
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	sidecar := "off"
 	status := "ok"
@@ -206,8 +209,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, code, map[string]any{
-		"status":   status,
-		"sidecar":  sidecar,
-		"accounts": len(transport.ListAccounts()),
+		"status":         status,
+		"sidecar":        sidecar,
+		"accounts":       len(transport.ListAccounts()),
+		"account_health": s.accountHealthSummary(),
 	})
 }

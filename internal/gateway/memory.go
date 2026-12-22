@@ -129,7 +129,7 @@ func (s *Server) semanticSummary(ctx context.Context, sess *gwSession, webModel 
 	if sess == nil || sess.ConvID == "" || !semanticSummaryEnabled() {
 		return ""
 	}
-	if accounts.LimitedUntil(sess.Account) > time.Now().Unix() {
+	if accounts.LimitedUntil(sess.Account) > time.Now().Unix() || accounts.IsInvalid(sess.Account) {
 		return ""
 	}
 	_ = s.paceWait(ctx, reqLogInfoFrom(ctx), sess.Account, webModel)

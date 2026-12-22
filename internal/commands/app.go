@@ -73,6 +73,8 @@ Serve:  claude serve [--port 8787] [--impersonate http://127.0.0.1:8790]
 Backup: claude backup [file] [--stdout]  (encrypted accounts)
 Restore: claude restore <file> [--merge|--replace]
 Logs:   claude logs [--tail N] [--follow]   (gateway log, rate-limit diagnosis)
+Health: claude accounts [--json]   (read-only account check: ok/invalid/limited/...)
+        claude health [--json]     (same check)
 Sidecar (optional, for Cloudflare-blocked servers):
         python3 impersonate_proxy.py   # then add --impersonate above
 `
@@ -430,6 +432,9 @@ func setupWithIO(account, proxy string, u *setupIO) error {
 			u.println(render.Bad(fmt.Sprintf("Cookie %d not saved: %s", i+1, err), p, u.color, u.width)...)
 			continue
 		}
+		// The cookie just validated read-only: clear any old
+		// invalid mark so the pool readmits this account now.
+		accounts.MarkHealth(name, accounts.HealthOK, "", "", time.Now())
 		saved++
 		savedNames = append(savedNames, name)
 		if account != "" {

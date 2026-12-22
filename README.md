@@ -92,6 +92,13 @@ switch and you only see the result.
 - `/pool list`, `/pool order <names...>`, `/pool quiet on|off`, `/pool on|off`
 - `/autoswitch on|off`
 - Save at least two accounts with `setup` for rotation.
+- `claude accounts` (or `claude health`) validates every pooled
+  account read-only (organizations + bootstrap; no chat quota) and
+  prints status (`ok`, `invalid`, `limited`, `cloudflare`,
+  `network`), default model, known limit windows and last
+  success/failure. `--json` for scripts, `--account <name>` for one.
+  An `invalid` account is skipped by the pool until a later check
+  finds it valid again; fix it with `claude setup --account <name>`.
 
 ## Controls inside the tool
 
@@ -115,7 +122,8 @@ are never read or sent. `/git` shows status and diff summary.
 cmd/claude          entry point
 internal/config     ~/.claude_cli.conf, private file writes
 internal/transport  claude.ai API, SSE streaming, proxy (incl. SOCKS5)
-internal/accounts   pool rotation, limited-until tracking
+internal/accounts   pool rotation, limited-until + health tracking
+internal/health     read-only account validation and classification
 internal/session    local transcript (source of truth), recap
 internal/render     markdown, tables, code highlight, palettes
 internal/term       line editing (arrows, history, Tab) via termios
@@ -175,9 +183,18 @@ Endpoints:
   reset time) from the usage endpoint. Auth required.
 - `GET /v1/limits` — self-measured rate-limit timing (see below).
   Auth required.
+- `GET /v1/accounts` — per-account health (fresh read-only check;
+  `?cached=1` for the last known picture). Auth required. The
+  gateway also checks in the background every 15 minutes
+  (`account_health_interval_minutes` in config or
+  `CLAUDE_ACCOUNT_HEALTH_INTERVAL_MINUTES`; `0`/`off` disables),
+  logs status transitions only, and skips `invalid` accounts until
+  they validate again.
 - `GET /health` — no auth, deep liveness for the watchdog:
-  `{"status":"ok","sidecar":"ok|off","accounts":N}` with HTTP 200,
-  or `{"status":"degraded","sidecar":"down","accounts":N}` with
+  `{"status":"ok","sidecar":"ok|off","accounts":N,
+  "account_health":{...}}` with HTTP 200 (per-account status
+  summary from the last check, no secrets, no network here),
+  or `{"status":"degraded","sidecar":"down","accounts":N,...}` with
   HTTP 503 when the impersonate sidecar is configured but
   unreachable (probed with a 2s timeout, no cookie sent).
 

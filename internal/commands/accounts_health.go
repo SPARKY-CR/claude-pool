@@ -1,0 +1,128 @@
+package commands
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"claude/internal/health"
+	"claude/internal/limits"
+	"claude/internal/transport"
+)
+
+// AccountsHealth validates every pooled account read-only
+// (organizations + bootstrap, no chat quota) and prints a table:
+//
+//	claude accounts [--json] [--account name]
+//	claude health   [--json] [--account name]
+//
+// Status is ok | invalid | limited | cloudflare | network. An
+// invalid account is skipped by the pool until a later check
+// finds it valid again. No cookie or account identity is printed.
+func AccountsHealth(args []string, account, proxy string) error {
+	jsonOut := false
+	for i := 0; i < len(args); i++ {
+		switch {
+		case args[i] == "--json":
+			jsonOut = true
+		case args[i] == "--account" && i+1 < len(args):
+			i++
+			account = args[i]
+		case strings.HasPrefix(args[i], "--account="):
+			account = strings.TrimPrefix(args[i], "--account=")
+		default:
+			return fmt.Errorf("usage: claude accounts [--json] [--account name]")
+		}
+	}
+	names := transport.ListAccounts()
+	if account != "" {
+		found := false
+		for _, n := range names {
+			if n == account {
+				found = true
+			}
+		}
+		if !found {
+			return fmt.Errorf("account '%s' not found; run setup first", account)
+		}
+		names = []string{account}
+	}
+	if len(names) == 0 {
+		return fmt.Errorf("no accounts saved; run setup first")
+	}
+	var records []limits.Record
+	if store := limits.NewStore(); store != nil {
+		records = store.Load()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	results := health.CheckAll(ctx, health.RealProbe(proxy), names, 30*time.Second, records)
+	if jsonOut {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(map[string]any{
+			"accounts": results,
+			"summary":  health.Summary(results),
+			"note":     "read-only check (organizations + bootstrap); no chat quota spent",
+		})
+	}
+	fmt.Println("Account health (read-only check, no chat quota spent):")
+	fmt.Printf("%-14s %-11s %-24s %-28s %-17s %s\n",
+		"ACCOUNT", "STATUS", "DEFAULT MODEL", "LIMIT WINDOWS", "LAST SUCCESS", "LAST FAILURE")
+	for _, r := range results {
+		fmt.Printf("%-14s %-11s %-24s %-28s %-17s %s\n",
+			trunc(r.Account, 14), r.Status, orDash(trunc(r.DefaultModel, 24)),
+			trunc(windowsText(r.Windows), 28), timeText(r.LastSuccess), timeText(r.LastFailure))
+		if r.Reason != "" && r.Status != "ok" {
+			fmt.Printf("%-14s %s\n", "", r.Reason)
+		}
+	}
+	summary := health.Summary(results)
+	fmt.Printf("\nSummary: ok %d, invalid %d, limited %d, cloudflare %d, network %d\n",
+		summary["ok"], summary["invalid"], summary["limited"],
+		summary["cloudflare"], summary["network"])
+	if summary["invalid"] > 0 {
+		fmt.Println("Invalid accounts are skipped by the pool until a check finds them valid again.")
+		fmt.Println("Fix one with: claude setup --account <name>")
+	}
+	return nil
+}
+
+func windowsText(ws []health.Window) string {
+	if len(ws) == 0 {
+		return "-"
+	}
+	parts := make([]string, 0, len(ws))
+	for _, w := range ws {
+		part := fmt.Sprintf("%s %.0f%%", w.Name, w.Utilization*100)
+		if w.ResetsAt > 0 {
+			part += " reset " + time.Unix(w.ResetsAt, 0).Format("01-02 15:04")
+		}
+		parts = append(parts, part)
+	}
+	return strings.Join(parts, "; ")
+}
+
+func timeText(unix int64) string {
+	if unix <= 0 {
+		return "-"
+	}
+	return time.Unix(unix, 0).Format("2006-01-02 15:04")
+}
+
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+func trunc(s string, n int) string {
+	if len([]rune(s)) <= n {
+		return s
+	}
+	return string([]rune(s)[:n-1]) + "…"
+}

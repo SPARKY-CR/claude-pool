@@ -57,7 +57,8 @@ func Serve(host, port, apiKey, proxy string) error {
 		{"Accounts", fmt.Sprintf("%d in pool", len(accounts))},
 		{"API key", render.MaskSecret(apiKey) + " (" + keyNote + ")"},
 		{"Sessions", "affinity, delta, parallel sessions"},
-		{"Health", "http://" + addr + "/health (deep: sidecar + accounts)"},
+		{"Health", "http://" + addr + "/health (deep: sidecar + account health)"},
+		{"Accounts", "GET /v1/accounts (auth) or: claude accounts"},
 	}
 	if imp := gw.impersonateURL(); imp != "" {
 		rows = append(rows, [2]string{"Sidecar", imp + " (health-checked)"})
@@ -102,6 +103,10 @@ func Serve(host, port, apiKey, proxy string) error {
 			refresh()
 		}
 	}()
+	// Periodic read-only account health checks (default 15m):
+	// a dead cookie is benched before a completion fails on it,
+	// and readmitted automatically when valid again.
+	gw.startAccountHealthLoop()
 	gw.logEvent(nil, "startup",
 		"address", addr,
 		"accounts", len(accounts),

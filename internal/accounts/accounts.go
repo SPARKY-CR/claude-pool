@@ -186,12 +186,14 @@ func MarkPosition(name string) {
 }
 
 // Pick returns the least-recently-used healthy account not in tried.
+// Accounts whose last health check proved the cookie invalid are
+// skipped until a later check marks them valid again.
 func (p *Pool) Pick(tried map[string]bool) string {
 	now := p.now().Unix()
 	best := ""
 	bestSeq := 0
 	for _, cand := range p.Order() {
-		if tried[cand] {
+		if tried[cand] || IsInvalid(cand) {
 			continue
 		}
 		until := LimitedUntil(cand)

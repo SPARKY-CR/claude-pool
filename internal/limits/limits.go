@@ -350,9 +350,9 @@ func BuildReport(records []Record, spacing map[string]float64) Report {
 // wait for their slot) instead of failing. Spacing adapts: a 429
 // widens it, sustained success relaxes it slowly toward the floor.
 type Pacer struct {
-	Initial time.Duration // first spacing (default 3s, browser-shaped requests)
-	Min     time.Duration // floor when relaxing (default 1s)
-	Max     time.Duration // ceiling after repeated 429s (default 120s)
+	Initial time.Duration // first spacing (default 2s; no pre-pacing beyond a token gap)
+	Min     time.Duration // floor when relaxing (default 0: proven success earns no wait)
+	Max     time.Duration // ceiling after repeated 429s (default 60s)
 	Enabled bool
 
 	Now   func() time.Time
@@ -362,8 +362,9 @@ type Pacer struct {
 	last    map[string]time.Time // last reserved send slot per account
 	success map[string]time.Time // last successful send per bucket
 	limited map[string]time.Time // last 429 observation (dedupe retries)
+	cool    map[string]time.Time // quiet cooldown deadline after a 429
 	spacing map[string]time.Duration
-	floor   map[string]time.Duration // learned minimum spacing (large-context buckets)
+	floor   map[string]time.Duration // modest large-context floor, relearned live
 	streak  map[string]int
 }
 
@@ -387,9 +388,9 @@ func NewPacer() *Pacer {
 		}
 	}
 	return &Pacer{
-		Initial: configSeconds("CLAUDE_PACING_INITIAL_SECONDS", "pacing_initial_seconds", 3),
-		Min:     configSeconds("CLAUDE_PACING_MIN_SECONDS", "pacing_min_seconds", 1),
-		Max:     configSeconds("CLAUDE_PACING_MAX_SECONDS", "pacing_max_seconds", 120),
+		Initial: configSeconds("CLAUDE_PACING_INITIAL_SECONDS", "pacing_initial_seconds", 2),
+		Min:     configSeconds("CLAUDE_PACING_MIN_SECONDS", "pacing_min_seconds", 0),
+		Max:     configSeconds("CLAUDE_PACING_MAX_SECONDS", "pacing_max_seconds", 60),
 		Enabled: enabled,
 	}
 }
@@ -423,18 +424,19 @@ func (p *Pacer) initLocked() {
 		p.last = map[string]time.Time{}
 		p.success = map[string]time.Time{}
 		p.limited = map[string]time.Time{}
+		p.cool = map[string]time.Time{}
 		p.spacing = map[string]time.Duration{}
 		p.floor = map[string]time.Duration{}
 		p.streak = map[string]int{}
 	}
-	if p.Initial <= 0 {
-		p.Initial = 3 * time.Second
+	if p.Initial < 0 {
+		p.Initial = 2 * time.Second
 	}
-	if p.Min <= 0 {
-		p.Min = 1 * time.Second
+	if p.Min < 0 {
+		p.Min = 0
 	}
 	if p.Max < p.Initial {
-		p.Max = 120 * time.Second
+		p.Max = 60 * time.Second
 	}
 }
 
@@ -491,6 +493,11 @@ func (p *Pacer) Wait(ctx context.Context, account string) (time.Duration, error)
 			slot = earliest
 		}
 	}
+	// Quiet cooldown: after a 429 no attempt may leave before
+	// the deadline; retries inside the window only extend it.
+	if cd, ok := p.cool[account]; ok && cd.After(slot) {
+		slot = cd
+	}
 	p.last[account] = slot
 	p.mu.Unlock()
 	wait := slot.Sub(now)
@@ -515,15 +522,15 @@ func (p *Pacer) MarkSent(account string) {
 	_ = account
 }
 
-// ObserveSized is Observe plus context-size learning: a large
-// effective context (Claude Code header + history, even when
-// the delta prompt itself is 67 chars) earns a minute of
-// spacing before the next send on that bucket. Measured live
-// 2026-12-22: second send at +7s 429, at +63s success, third
-// at +44s 429 again. The 60s is a floor, not a one-off:
-// success relaxation must not decay below it while the bucket
-// keeps serving large contexts, or every third tool round
-// burst-limits. A small-context success clears the floor.
+// ObserveSized is Observe plus context-size learning.
+// Comparable gateways send immediately and cool down after a
+// 429, but they ride OAuth/API buckets; the claude.ai web
+// burst bucket rejects a second large-context send seconds
+// later (live 2026-12-22: delta at +1s and +5s both 429 on
+// both accounts, rotation recap also 429, no-floor run timed
+// out at 5m vs 2m03s with pacing). So a modest floor stays:
+// 12s / 15s / 20s by effective size, far below the old
+// 20-40s, and only a real 429 widens beyond it.
 func (p *Pacer) ObserveSized(account, outcome string, promptChars int) {
 	p.Observe(account, outcome)
 	if p == nil || !p.Enabled || outcome != "success" {
@@ -536,21 +543,16 @@ func (p *Pacer) ObserveSized(account, outcome string, promptChars int) {
 		delete(p.floor, account)
 		return
 	}
-	// Floor scales with effective context: 60s proved too
-	// short at ~26k chars (delta at +63s still 429,
-	// 2026-12-22), so larger contexts space wider.
-	floor := 60 * time.Second
+	floor := 12 * time.Second
 	if promptChars >= 25000 {
-		floor = 90 * time.Second
+		floor = 15 * time.Second
 	}
 	if promptChars >= 40000 {
-		floor = 120 * time.Second
+		floor = 20 * time.Second
 	}
-	if p.floor[account] < floor {
-		p.floor[account] = floor
-	}
-	if p.spacing[account] < p.floor[account] {
-		p.spacing[account] = p.floor[account]
+	p.floor[account] = floor
+	if p.spacing[account] < floor {
+		p.spacing[account] = floor
 	}
 }
 
@@ -559,7 +561,7 @@ func (p *Pacer) ObserveSized(account, outcome string, promptChars int) {
 // for 20s so in-gateway retries of one request cannot explode
 // the spacing. When the gap since the last success is known and
 // larger, spacing learns that real window. Every success relaxes
-// spacing by 30% toward the floor (browser-shaped successes are
+// spacing by 50% toward the floor (browser-shaped successes are
 // the ground truth) and moves the pacing base.
 func (p *Pacer) Observe(account, outcome string) {
 	if p == nil || !p.Enabled {
@@ -578,20 +580,23 @@ func (p *Pacer) Observe(account, outcome string) {
 		if last, ok := p.limited[account]; ok && now.Sub(last) < 20*time.Second {
 			return
 		}
+		_, seen := p.limited[account]
 		p.limited[account] = now
 		p.streak[account] = 0
-		next := cur*5/4 + 2*time.Second
-		if next < 60*time.Second {
-			// Measured live (Claude Code, 2026-12-22): a short
-			// 429 right after a success stayed limited ~90s;
-			// frequent retries only waste quota checks. Learn
-			// a minute-scale spacing; successes relax it fast.
-			next = 60 * time.Second
+		next := cur * 2
+		_ = seen
+		if next < 10*time.Second {
+			next = 10 * time.Second
 		}
 		if succ, ok := p.success[account]; ok {
-			if gap := now.Sub(succ); gap > next && gap <= 90*time.Second {
+			if gap := now.Sub(succ); gap+5*time.Second > next && gap <= 50*time.Second {
+				// 429 at gap G proves safe spacing > G; learn
+				// G+5, capped by Max below.
 				next = gap + 5*time.Second
 			}
+		}
+		if cd := now.Add(30 * time.Second); cd.After(p.cool[account]) {
+			p.cool[account] = cd
 		}
 		if next > p.Max {
 			next = p.Max
@@ -603,7 +608,7 @@ func (p *Pacer) Observe(account, outcome string) {
 		p.last[account] = now
 		delete(p.limited, account)
 		p.streak[account]++
-		next := time.Duration(float64(cur) * 0.7)
+		next := time.Duration(float64(cur) * 0.5)
 		if next < p.Min {
 			next = p.Min
 		}

@@ -51,11 +51,11 @@ func retryBackoffs() []time.Duration {
 			return out
 		}
 	}
-	// Measured 2026-12-22: retries at +25/+60/+90s after a
-	// burst 429 were all still limited, and each extra attempt
-	// appears to extend the penalty. One retry after a full
-	// quiet window, not a hammering series.
-	return []time.Duration{120 * time.Second}
+	// Ladder like comparable gateways: a short absorb retry,
+	// then one quiet retry. Rotation to another account happens
+	// before either (see gateway failover), so this only runs
+	// when no other healthy account can take over.
+	return []time.Duration{30 * time.Second, 60 * time.Second}
 }
 
 // retryAfterSeconds parses a Retry-After header value (seconds or

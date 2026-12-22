@@ -85,13 +85,13 @@ func TestStoreAppendCapsAndIntervals(t *testing.T) {
 
 func TestPacerAdaptiveSpacing(t *testing.T) {
 	p := &Pacer{Initial: 20 * time.Second, Min: 8 * time.Second,
-		Max: 300 * time.Second, Enabled: true}
+		Max: 60 * time.Second, Enabled: true}
 	if got := p.Spacing("a1"); got != 20*time.Second {
 		t.Fatalf("initial spacing %v", got)
 	}
 	p.Observe("a1", "rate_limited")
-	if got := p.Spacing("a1"); got != 60*time.Second {
-		t.Fatalf("after 429 spacing %v want 60s", got)
+	if got := p.Spacing("a1"); got != 40*time.Second {
+		t.Fatalf("after 429 spacing %v want 40s", got)
 	}
 	// Sustained success relaxes slowly, never below floor.
 	for i := 0; i < 200; i++ {
@@ -106,7 +106,7 @@ func TestPacerAdaptiveSpacing(t *testing.T) {
 	for i := 0; i < 40; i++ {
 		p.Observe("a1", "rate_limited")
 	}
-	if got := p.Spacing("a1"); got != 300*time.Second {
+	if got := p.Spacing("a1"); got != 60*time.Second {
 		t.Fatalf("capped spacing %v", got)
 	}
 }
@@ -176,18 +176,18 @@ func TestInferIgnoresPreBrowserShapeRecords(t *testing.T) {
 
 func TestPacerDefaultsLowAndRelaxesFast(t *testing.T) {
 	p := NewPacer()
-	if p.Initial != 3*time.Second || p.Min != 1*time.Second {
+	if p.Initial != 2*time.Second || p.Min != 0 {
 		t.Fatalf("defaults initial=%v min=%v", p.Initial, p.Min)
 	}
 	p.Observe("a|sonnet", "rate_limited")
-	if got := p.Spacing("a|sonnet"); got != 60*time.Second {
-		t.Fatalf("fresh 429 spacing %v want 60s", got)
+	if got := p.Spacing("a|sonnet"); got != 10*time.Second {
+		t.Fatalf("fresh 429 spacing %v want 10s", got)
 	}
 	for i := 0; i < 3; i++ {
 		p.Observe("a|sonnet", "success")
 	}
-	if got := p.Spacing("a|sonnet"); got != 20580000000 {
-		t.Fatalf("relaxed spacing %v want ~2s", got)
+	if got := p.Spacing("a|sonnet"); got != 1250*time.Millisecond {
+		t.Fatalf("relaxed spacing %v want 1.25s", got)
 	}
 }
 
@@ -202,7 +202,7 @@ func TestPacerRetry429DoesNotExplodeSpacing(t *testing.T) {
 		p.Observe("a|sonnet", "rate_limited")
 		now = now.Add(3 * time.Second)
 	}
-	if got := p.Spacing("a|sonnet"); got > 61*time.Second {
+	if got := p.Spacing("a|sonnet"); got > 62*time.Second {
 		t.Fatalf("retry 429s exploded spacing to %v", got)
 	}
 	// Long after last success, no pacing wait stacks on top.
@@ -212,25 +212,39 @@ func TestPacerRetry429DoesNotExplodeSpacing(t *testing.T) {
 	}
 }
 
-func TestPacerLargeContextFloorPersists(t *testing.T) {
-	p := &Pacer{Initial: 3 * time.Second, Min: time.Second,
-		Max: 120 * time.Second, Enabled: true}
+func TestPacerLargeContextModestFloor(t *testing.T) {
+	p := &Pacer{Initial: 2 * time.Second, Min: 0,
+		Max: 60 * time.Second, Enabled: true}
 	p.ObserveSized("a|sonnet", "success", 30000)
-	if got := p.Spacing("a|sonnet"); got != 90*time.Second {
-		t.Fatalf("spacing after large success = %v, want 90s", got)
+	if got := p.Spacing("a|sonnet"); got != 15*time.Second {
+		t.Fatalf("spacing after large success = %v, want 15s", got)
 	}
-	// Successes must not relax below the floor (the +44s third
-	// send burst-limited live when spacing decayed to 42s).
 	for i := 0; i < 3; i++ {
 		p.ObserveSized("a|sonnet", "success", 30000)
 	}
-	if got := p.Spacing("a|sonnet"); got != 90*time.Second {
-		t.Fatalf("spacing decayed below floor: %v", got)
+	if got := p.Spacing("a|sonnet"); got != 15*time.Second {
+		t.Fatalf("spacing decayed below modest floor: %v", got)
 	}
-	// A small-context success clears the floor.
 	p.ObserveSized("a|sonnet", "success", 100)
 	p.Observe("a|sonnet", "success")
-	if got := p.Spacing("a|sonnet"); got >= 90*time.Second {
+	if got := p.Spacing("a|sonnet"); got >= 15*time.Second {
 		t.Fatalf("floor not cleared by small context: %v", got)
+	}
+}
+
+func TestPacerCooldownQueuesAfter429(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	p := &Pacer{Initial: 3 * time.Second, Min: time.Second, Max: 300 * time.Second, Enabled: true,
+		Now:   func() time.Time { return now },
+		Sleep: func(ctx context.Context, d time.Duration) error { now = now.Add(d); return nil }}
+	p.ObserveSized("a|sonnet", "success", 26000)
+	now = now.Add(90 * time.Second)
+	p.Observe("a|sonnet", "rate_limited") // 429 at +90s gap
+	if got := p.Spacing("a|sonnet"); got != 30*time.Second {
+		t.Fatalf("learned spacing %v want 30s", got)
+	}
+	// Next send queues until cooldown (429+30s), no hammering.
+	if w, _ := p.Wait(context.Background(), "a|sonnet"); w != 30*time.Second {
+		t.Fatalf("cooldown wait %v want 30s", w)
 	}
 }

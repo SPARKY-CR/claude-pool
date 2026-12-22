@@ -862,6 +862,11 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 				!shortRateLimit(te) ||
 				(effectiveChars < 10000 &&
 					len(tried) < len(transport.ListAccounts()) && pool.Pick(tried) != "") {
+				// Small-context short 429: rotate immediately.
+				// Large-context: rotation sends an ~11k recap
+				// into the other account's burst bucket and
+				// also 429s (live 2026-12-22); quiet retry on
+				// the same conversation is cheaper.
 				break
 			}
 			wait := backoffs[retry]

@@ -125,7 +125,7 @@ func (c *Client) doViaSidecar(ctx context.Context, method, target string, header
 			// sidecar connection is the cancellation signal.
 			return nil, ctx.Err()
 		}
-		return nil, &Error{Msg: "Impersonate sidecar unreachable at " + c.Impersonate + ". Start it first: python3 impersonate_proxy.py"}
+		return nil, &Error{Msg: "Impersonate sidecar unreachable at " + c.Impersonate + ". Start it first: python3 lib/impersonate_proxy.py"}
 	}
 	if resp.Header.Get("X-Impersonate-Error") != "" {
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))

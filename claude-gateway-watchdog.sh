@@ -9,18 +9,20 @@
 # (copy-truncate rotation, one old copy kept, chmod 600).
 #
 # Usage:
-#   ./claude-gateway-watchdog.sh           # run in foreground
-#   nohup ./claude-gateway-watchdog.sh >> watchdog.log 2>&1 &
-#   ./claude-gateway-watchdog.sh status    # pids + health bodies
-#   ./claude-gateway-watchdog.sh stop      # stop watchdog + children
+#   ./lib/claude-gateway-watchdog.sh           # run in foreground
+#   nohup ./lib/claude-gateway-watchdog.sh >> watchdog.log 2>&1 &
+#   ./lib/claude-gateway-watchdog.sh status    # pids + health bodies
+#   ./lib/claude-gateway-watchdog.sh stop      # stop watchdog + children
+# (Old flat layout next to the binary still works.)
 #
 # Configuration (environment):
-#   CLAUDE_GATEWAY_DIR   folder with the binary + impersonate_proxy.py
-#                        (default: this script's folder)
+#   CLAUDE_GATEWAY_DIR   install folder with the binary
+#                        (default: parent of lib/, else script folder)
 #   CLAUDE_BIN           gateway binary (default: claude-amd64 or
 #                        claude-arm64 in CLAUDE_GATEWAY_DIR, else claude)
 #   PYTHON               python for the sidecar (default: python3)
-#   SIDECAR_SCRIPT       default: $CLAUDE_GATEWAY_DIR/impersonate_proxy.py
+#   SIDECAR_SCRIPT       default: $CLAUDE_GATEWAY_DIR/lib/impersonate_proxy.py
+#                        (falls back to the old flat location)
 #   WATCHDOG_SIDECAR     auto (default) | on | off
 #                        auto: use the sidecar when python3 + curl_cffi
 #                        are available, else run the gateway direct.
@@ -46,9 +48,23 @@ set -u
 umask 077
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-DIR=${CLAUDE_GATEWAY_DIR:-$SCRIPT_DIR}
+# New layout: watchdog lives in <install>/lib/, binary at <install>/claude.
+# Old flat layout: watchdog next to the binary. Support both.
+case "$SCRIPT_DIR" in
+    */lib) DEFAULT_DIR=$(dirname -- "$SCRIPT_DIR") ;;
+    *)     DEFAULT_DIR=$SCRIPT_DIR ;;
+esac
+DIR=${CLAUDE_GATEWAY_DIR:-$DEFAULT_DIR}
 PYTHON=${PYTHON:-python3}
-SIDECAR_SCRIPT=${SIDECAR_SCRIPT:-$DIR/impersonate_proxy.py}
+if [ -n "${SIDECAR_SCRIPT:-}" ]; then
+    :
+elif [ -f "$DIR/lib/impersonate_proxy.py" ]; then
+    SIDECAR_SCRIPT=$DIR/lib/impersonate_proxy.py
+elif [ -f "$SCRIPT_DIR/impersonate_proxy.py" ]; then
+    SIDECAR_SCRIPT=$SCRIPT_DIR/impersonate_proxy.py
+else
+    SIDECAR_SCRIPT=$DIR/lib/impersonate_proxy.py
+fi
 SIDECAR_MODE=${WATCHDOG_SIDECAR:-auto}
 HOST=${GATEWAY_HOST:-127.0.0.1}
 PORT=${GATEWAY_PORT:-8787}

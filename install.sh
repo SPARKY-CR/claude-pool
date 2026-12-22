@@ -89,10 +89,19 @@ main() {
     install_dir="${HOME}/.local/bin"
   fi
   step 4 "Installing to ${install_dir}"
-  mkdir -p "$install_dir"
+  mkdir -p "$install_dir/lib"
   install -m 0755 "$stage/claude" "$install_dir/claude"
-  install -m 0644 "$stage/impersonate_proxy.py" "$install_dir/impersonate_proxy.py"
-  install -m 0755 "$stage/claude-gateway-watchdog.sh" "$install_dir/claude-gateway-watchdog.sh" 2>/dev/null || true
+  # New layout: lib/ holds the sidecar + watchdog. Fall back to the
+  # old flat archive layout so older releases still install cleanly.
+  if [ -f "$stage/lib/impersonate_proxy.py" ]; then
+    install -m 0644 "$stage/lib/impersonate_proxy.py" "$install_dir/lib/impersonate_proxy.py"
+    install -m 0755 "$stage/lib/claude-gateway-watchdog.sh" "$install_dir/lib/claude-gateway-watchdog.sh" 2>/dev/null || true
+  else
+    install -m 0644 "$stage/impersonate_proxy.py" "$install_dir/lib/impersonate_proxy.py"
+    install -m 0755 "$stage/claude-gateway-watchdog.sh" "$install_dir/lib/claude-gateway-watchdog.sh" 2>/dev/null || true
+  fi
+  # Migration: remove old flat copies from previous installs.
+  rm -f "$install_dir/impersonate_proxy.py" "$install_dir/claude-gateway-watchdog.sh"
 
   case ":$PATH:" in
     *":${install_dir}:"*) run_cmd="claude" ;;
@@ -103,6 +112,7 @@ main() {
   echo "Installed successfully"
   echo "----------------------"
   echo "Binary : ${install_dir}/claude"
+  echo "Lib    : ${install_dir}/lib/ (sidecar + watchdog)"
   echo "Run    : ${run_cmd}"
   echo
   echo "Next steps:"

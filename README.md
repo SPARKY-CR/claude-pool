@@ -54,8 +54,18 @@ cd claude-pool-*-linux-amd64
 ./claude serve            # local API gateway on 127.0.0.1:8787
 ```
 
+Installed layout is clean -- only the binary at the root:
+
+```
+claude/
+|-- claude                       # main program
+`-- lib/
+    |-- impersonate_proxy.py     # browser-fingerprint sidecar
+    `-- claude-gateway-watchdog.sh
+```
+
 Termux: same steps with the `android-arm64` archive. The optional
-browser-fingerprint sidecar (`impersonate_proxy.py`, needs Python +
+browser-fingerprint sidecar (`lib/impersonate_proxy.py`, needs Python +
 `curl_cffi`) is included in every archive for datacenter IPs.
 
 Build from source: `bash ci/build.sh` cross-compiles every platform
@@ -455,14 +465,14 @@ Connect OpenCode (`opencode.json`):
 
 On a datacenter server, Cloudflare may block plain Go requests to
 claude.ai even with a valid cookie. The optional Python sidecar
-`impersonate_proxy.py` (curl_cffi) replays the gateway's requests
+`lib/impersonate_proxy.py` (curl_cffi) replays the gateway's requests
 with a real Chrome TLS/HTTP fingerprint, which reaches the API from
 the same server. It is the only Python piece and it is off by
 default; direct behavior is unchanged without it.
 
 ```sh
 pip install curl_cffi
-python3 impersonate_proxy.py            # 127.0.0.1:8790, keep running
+python3 lib/impersonate_proxy.py        # 127.0.0.1:8790, keep running
 ./claude setup --account test --impersonate http://127.0.0.1:8790
 ./claude serve --impersonate http://127.0.0.1:8790
 ```
@@ -497,7 +507,7 @@ test_impersonate_proxy`.
 
 ### Keep it alive without systemd: watchdog
 
-`claude-gateway-watchdog.sh` starts the sidecar
+`lib/claude-gateway-watchdog.sh` starts the sidecar
 (127.0.0.1:8790) and the gateway (127.0.0.1:8787), polls the deep
 `/health` endpoints, and restarts whichever is down with
 exponential backoff (a degraded gateway whose sidecar is healthy
@@ -509,10 +519,10 @@ systemd, no root, localhost only -- safe on a small sandbox. Run
 it as the same user that ran `setup` so HOME finds the accounts:
 
 ```sh
-chmod +x claude-gateway-watchdog.sh
-nohup ./claude-gateway-watchdog.sh >> watchdog.log 2>&1 &
-./claude-gateway-watchdog.sh status
-./claude-gateway-watchdog.sh stop
+chmod +x lib/claude-gateway-watchdog.sh
+nohup ./lib/claude-gateway-watchdog.sh >> watchdog.log 2>&1 &
+./lib/claude-gateway-watchdog.sh status
+./lib/claude-gateway-watchdog.sh stop
 ./claude logs --follow     # the structured gateway log
 ```
 

@@ -76,7 +76,7 @@ Logs:   claude logs [--tail N] [--follow]   (gateway log, rate-limit diagnosis)
 Health: claude accounts [--json]   (read-only account check: ok/invalid/limited/...)
         claude health [--json]     (same check)
 Sidecar (optional, for Cloudflare-blocked servers):
-        python3 impersonate_proxy.py   # then add --impersonate above
+        python3 lib/impersonate_proxy.py   # then add --impersonate above
 `
 
 var SlashCommands = []struct{ Name, Desc string }{

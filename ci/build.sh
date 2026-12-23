@@ -5,6 +5,11 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 VERSION="${VERSION:-dev}"
+# VERSION=auto: next patch release after the highest existing tag.
+if [ "$VERSION" = "auto" ]; then
+  VERSION="$(bash ci/next-version.sh)"
+fi
+echo "version: $VERSION"
 OUT="${OUT:-dist}"
 mkdir -p "$OUT"
 

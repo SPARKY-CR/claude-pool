@@ -14,7 +14,9 @@ check() { # expected, tags...
   echo "ok: [$*] -> $got"
 }
 
-check v0.1.0
+# Explicit empty tag list: with no argument the script reads real git
+# tags, which exist in CI (fetch-depth: 0) and broke this check there.
+check v0.1.0 ""
 check v1.1.1 v1.0.0 v1.1.0
 check v1.10.1 v1.9.9 v1.10.0
 check v2.0.1 v1.9.9 v2.0.0

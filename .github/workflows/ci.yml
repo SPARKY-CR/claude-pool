@@ -6,11 +6,16 @@ on:
   workflow_dispatch:
 permissions:
   contents: write
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version: "1.23"
@@ -19,16 +24,28 @@ jobs:
           go vet ./...
           go test ./...
           python3 -m py_compile impersonate_proxy.py sync_hermes_models.py
+          bash ci/test-next-version.sh
+      - name: version
+        id: version
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "version=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=$(bash ci/next-version.sh)" >> "$GITHUB_OUTPUT"
+          fi
       - name: build all platforms
         env:
-          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: bash ci/build.sh
       - uses: actions/upload-artifact@v4
         with:
           name: claude-pool-binaries
           path: dist/
       - name: release
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'push'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.version.outputs.version }}
+          name: ${{ steps.version.outputs.version }}
+          generate_release_notes: true
           files: dist/*

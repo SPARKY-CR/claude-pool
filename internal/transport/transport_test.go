@@ -1,9 +1,26 @@
 package transport
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestResolveCookiePicksPoolAccount(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for _, k := range []string{"CLAUDE_SESSION_COOKIE", "CLAUDE_SESSION_KEY", "CLAUDE_SESSION_KEY_FILE", "CLAUDE_CF_CLEARANCE"} {
+		t.Setenv(k, "")
+	}
+	if err := os.WriteFile(filepath.Join(home, ".claude_session_key_test"), []byte("fake-pool-key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h, err := ResolveCookie("", "")
+	if err != nil || h != "sessionKey=fake-pool-key" {
+		t.Fatalf("default must auto-pick pool account: %q err=%v", h, err)
+	}
+}
 
 func TestSSEParsing(t *testing.T) {
 	raw := "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n" +

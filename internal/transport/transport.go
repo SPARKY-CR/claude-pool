@@ -370,6 +370,13 @@ func ResolveCookie(cookieFile, account string) (string, error) {
 	if h != "" {
 		return withCF(h), nil
 	}
+	// Default chat auto-picks a pool account: named account files
+	// (~/.claude_session_key_<name>) count even without --account.
+	for _, name := range ListAccounts() {
+		if h, _ := ReadCookieFile(AccountFile(name), false); h != "" {
+			return withCF(h), nil
+		}
+	}
 	return "", &Error{Msg: "No session cookie found. Run setup and paste your sessionKey."}
 }
 

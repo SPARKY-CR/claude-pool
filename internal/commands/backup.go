@@ -43,8 +43,7 @@ func Backup(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Println("Backup accounts")
-	fmt.Println("---------------")
+	printBanner("Claude backup", "Encrypted account backup.")
 	fmt.Printf("[1/2] Accounts: %s\n", strings.Join(accountNames(p), ", "))
 	fmt.Println("      Choose a passphrase (at least 8 characters). It is hidden while you type.")
 	pass := term.ReadHidden("      Passphrase: ")

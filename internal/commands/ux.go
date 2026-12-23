@@ -1,9 +1,15 @@
 package commands
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"claude/internal/config"
+	"claude/internal/render"
+	"claude/internal/sidecar"
+	"claude/internal/term"
 )
 
 // SelfCmd is the exact command the user typed to run this binary
@@ -70,3 +76,32 @@ func Help() string {
 	}
 	return strings.ReplaceAll(HelpText, "claude ", self+" ")
 }
+
+// uiColor/uiPalette: every command screen shares chat's palette.
+func uiColor() bool {
+	return config.Get("theme") != "off" && os.Getenv("NO_COLOR") == "" && term.IsTTY(os.Stdout)
+}
+func uiPalette() render.Palette { return render.PaletteFor(config.Get("style"), uiColor()) }
+
+// printBanner is the shared title block (same as chat/serve/setup).
+func printBanner(title, subtitle string) {
+	for _, l := range render.Banner(title, subtitle, uiPalette(), uiColor(), render.Width()) {
+		fmt.Println(l)
+	}
+}
+
+// ModelLabel is the one model display everywhere: the chosen model,
+// else the account's cached default, else "default (auto)".
+func ModelLabel(chosen, account string) string {
+	if chosen != "" {
+		return chosen
+	}
+	if account != "" {
+		if m := config.Get("health_default_model_" + account); m != "" {
+			return m + " (default)"
+		}
+	}
+	return "default (auto)"
+}
+
+func sidecarHintText() string { return sidecar.InstallHint() }

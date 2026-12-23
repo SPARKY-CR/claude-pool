@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"claude/internal/config"
 	"claude/internal/netutil"
@@ -230,7 +231,8 @@ func socksDial(proxyURL *url.URL, remoteDNS bool) func(ctx context.Context, netw
 }
 
 func httpClient(proxy string) (*http.Client, error) {
-	tr := &http.Transport{ForceAttemptHTTP2: true, DialContext: netutil.DialContext}
+	tr := &http.Transport{ForceAttemptHTTP2: true, DialContext: netutil.DialContext,
+		TLSHandshakeTimeout: 15 * time.Second, ResponseHeaderTimeout: 45 * time.Second}
 	if proxy != "" {
 		if !ValidProxy(proxy) {
 			return nil, &Error{Msg: "Error: bad proxy address. Use socks5h://127.0.0.1:1080 or http://host:port."}

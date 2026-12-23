@@ -8,6 +8,8 @@ import (
 
 	"claude/internal/commands"
 	"claude/internal/gateway"
+	"claude/internal/sidecar"
+	"claude/internal/transport"
 )
 
 // version is stamped at build time: -X main.version=<tag>
@@ -121,6 +123,20 @@ func main() {
 			os.Exit(1)
 		}
 		return
+	}
+	// Auto-start the fingerprint sidecar when installed, so no
+	// second terminal is needed; a plain note says how to enable
+	// it when python3/curl_cffi are missing. Skipped with a proxy
+	// (the proxy is the egress then) and for update/backup/logs.
+	needsNet := serve || setup || len(rest) == 0 ||
+		(len(rest) > 0 && (rest[0] == "accounts" || rest[0] == "health"))
+	if needsNet && transport.ResolveProxy(proxy) == "" {
+		if _, note, stop := sidecar.Ensure(); note != "" {
+			fmt.Fprintln(os.Stderr, note)
+			defer stop()
+		} else {
+			defer stop()
+		}
 	}
 	if len(rest) > 0 && (rest[0] == "accounts" || rest[0] == "health") {
 		if err := commands.AccountsHealth(rest[1:], account, proxy); err != nil {

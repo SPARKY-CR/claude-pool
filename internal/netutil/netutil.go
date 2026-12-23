@@ -83,12 +83,12 @@ func isDNSError(err error) bool {
 // DialContext dials with the system resolver first and retries
 // once through the fallback resolver on a DNS failure.
 func DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	d := net.Dialer{Timeout: 20 * time.Second, KeepAlive: 30 * time.Second}
+	d := net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	conn, err := d.DialContext(ctx, network, addr)
 	if err == nil || !isDNSError(err) {
 		return conn, err
 	}
-	d2 := net.Dialer{Timeout: 20 * time.Second, KeepAlive: 30 * time.Second, Resolver: Resolver()}
+	d2 := net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second, Resolver: Resolver()}
 	return d2.DialContext(ctx, network, addr)
 }
 

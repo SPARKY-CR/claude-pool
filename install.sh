@@ -115,6 +115,16 @@ main() {
   echo "Lib    : ${install_dir}/lib/ (sidecar + watchdog)"
   echo "Run    : ${run_cmd}"
   echo
+  # Sidecar (browser fingerprint) auto-starts when python3 +
+  # curl_cffi exist; say exactly how to enable it when they don't.
+  if command -v python3 >/dev/null 2>&1 && python3 -c 'import curl_cffi' >/dev/null 2>&1; then
+    echo "Sidecar: ready (auto-starts with chat/accounts/serve)"
+  elif [ -n "${TERMUX_VERSION:-}" ] || [ -d /data/data/com.termux ]; then
+    echo "Sidecar: off (optional). Enable: pkg install python && pip install --pre curl_cffi"
+  else
+    echo "Sidecar: off (optional). Enable: pip install curl_cffi"
+  fi
+  echo
   echo "Next steps:"
   echo "  ${run_cmd} setup    # add an account (sessionKey, hidden paste)"
   echo "  ${run_cmd} serve    # local API gateway on 127.0.0.1:8787"

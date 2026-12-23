@@ -8,6 +8,7 @@ import (
 	"os"
 	"time"
 
+	"claude/internal/config"
 	"claude/internal/render"
 	"claude/internal/term"
 	"claude/internal/transport"
@@ -41,10 +42,7 @@ func Serve(host, port, apiKey, proxy string) error {
 		return err
 	}
 	color := os.Getenv("NO_COLOR") == "" && term.IsTTY(os.Stdout)
-	p := render.Palette{}
-	if color {
-		p = render.Styles["warm"]
-	}
+	p := render.PaletteFor(config.Get("style"), color)
 	keyNote := "saved in ~/.claude_api_key"
 	if created {
 		keyNote = "new key, saved in ~/.claude_api_key"
@@ -61,8 +59,20 @@ func Serve(host, port, apiKey, proxy string) error {
 		{"Check", "GET /v1/accounts (auth)"},
 	}
 	if imp := gw.impersonateURL(); imp != "" {
-		rows = append(rows, [2]string{"Sidecar", imp + " (health-checked)"})
+		rows = append(rows, [2]string{"Sidecar", imp + " (auto, health-checked)"})
+	} else {
+		rows = append(rows, [2]string{"Sidecar", "off (direct; enable: pip install curl_cffi)"})
 	}
+	model := config.Get("model")
+	if model == "" && len(accounts) > 0 {
+		model = config.Get("health_default_model_" + accounts[0])
+	}
+	if model == "" {
+		model = "default (auto)"
+	} else if config.Get("model") == "" {
+		model += " (default)"
+	}
+	rows = append(rows, [2]string{"Model", model})
 	if d := gw.upstreamTimeout(); d > 0 {
 		rows = append(rows, [2]string{"Timeout", d.String() + " per completion"})
 	}

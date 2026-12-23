@@ -54,9 +54,7 @@ func Limits() error {
 	}
 	records := store.Load()
 	report := limits.BuildReport(records, nil)
-	fmt.Println("Rate limits")
-	fmt.Println("-----------")
-	fmt.Println("Exact windows come from Claude itself (message_limit); spacing is self-measured.")
+	printBanner("Claude limits", "Exact windows come from Claude itself (message_limit); spacing is self-measured.")
 	printProjectHealth()
 	if report.Overall.Samples == 0 {
 		fmt.Println("\nNo attempts recorded yet. Next: " + SelfCmd() + " serve, send one message, then " + SelfCmd() + " limits")

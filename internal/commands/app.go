@@ -197,15 +197,8 @@ func (a *App) colorOn() bool {
 	return a.Theme != "off" && os.Getenv("NO_COLOR") == "" && term.IsTTY(os.Stdout)
 }
 func (a *App) palette() render.Palette {
-	if !a.colorOn() {
-		return render.Palette{}
-	}
-	p := render.Styles[a.Style]
-	if a.Style == "warm" && (a.Theme == "light" || a.Theme == "ocean") {
-		t := render.Themes[a.Theme]
-		p.You, p.Claude, p.Head, p.Code = t.You, t.Claude, t.Head, t.Code
-	}
-	return p
+	// Same palette source as setup/serve/accounts/limits.
+	return render.PaletteFor(a.Style, a.colorOn())
 }
 func (a *App) dim(s string) string {
 	p := a.palette()
@@ -238,7 +231,9 @@ func (a *App) resolveOrg() (string, error) {
 	if a.org != "" {
 		return a.org, nil
 	}
-	org, err := a.client.OrgUUID(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	org, err := a.client.OrgUUID(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -268,12 +263,12 @@ func (a *App) header() {
 		}
 	}
 	p := a.palette()
-	for _, l := range render.Banner("claude", "account: "+a.accountKey()+" · "+title, p, a.colorOn(), render.Width()) {
+	for _, l := range render.Banner("Claude chat", "account: "+a.accountKey()+" · model: "+ModelLabel(a.Model, a.accountKey())+" · "+title, p, a.colorOn(), render.Width()) {
 		fmt.Println(l)
 	}
 }
 func (a *App) statusLine() {
-	line := a.accountKey() + " · " + orDefault(a.Model, "default model")
+	line := a.accountKey() + " · " + ModelLabel(a.Model, a.accountKey())
 	if a.usagePct != nil {
 		line += fmt.Sprintf(" · quota %.0f%%", *a.usagePct)
 	}
@@ -310,10 +305,7 @@ func (u *setupIO) println(lines ...string) {
 	}
 }
 func (u *setupIO) palette() render.Palette {
-	if !u.color {
-		return render.Palette{}
-	}
-	return render.Styles["warm"]
+	return render.PaletteFor(config.Get("style"), u.color)
 }
 
 func Setup(account, proxy string) error {
@@ -404,7 +396,9 @@ func setupWithIO(account, proxy string, u *setupIO) error {
 			u.println(render.Bad(fmt.Sprintf("Cookie %d not saved: %s", i+1, err), p, u.color, u.width)...)
 			continue
 		}
-		orgs, err := client.Organizations(context.Background())
+		vctx, vcancel := context.WithTimeout(context.Background(), 30*time.Second)
+		orgs, err := client.Organizations(vctx)
+		vcancel()
 		if err != nil {
 			u.println(render.Bad(fmt.Sprintf("Cookie %d not saved: %s", i+1, err), p, u.color, u.width)...)
 			continue
@@ -500,7 +494,9 @@ func (a *App) sendOnce(prompt string) (*sendResult, error) {
 		}
 	}
 	if a.conv == "" {
-		conv, err := a.client.CreateConversation(context.Background(), org, a.Model)
+		cctx, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
+		conv, err := a.client.CreateConversation(cctx, org, a.Model)
+		ccancel()
 		if conv != "" {
 			// Record even on error: it may exist server-side
 			// and can be reused instead of orphaned.
@@ -760,6 +756,9 @@ func (a *App) Send(userText string) {
 			}
 		}
 		fmt.Println("Error sending message:", err)
+		if isNetworkErr(err) {
+			fmt.Println("Next: check the connection/VPN, or set a proxy: " + SelfCmd() + " setup (proxy step). Sidecar: " + sidecarHintText())
+		}
 		if a.Effort != "" {
 			fmt.Println("If effort is unsupported on this model/plan, try /effort off.")
 		}
@@ -1589,3 +1588,9 @@ func (a *App) cmdHide(arg string, hide bool) {
 }
 
 var _ = sort.Strings
+
+func isNetworkErr(err error) bool {
+	m := strings.ToLower(err.Error())
+	return strings.Contains(m, "network") || strings.Contains(m, "timeout") ||
+		strings.Contains(m, "deadline") || strings.Contains(m, "unreachable")
+}

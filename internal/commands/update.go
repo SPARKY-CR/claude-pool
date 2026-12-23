@@ -39,8 +39,7 @@ func Update(current string, args []string) error {
 	if runtime.GOOS == "windows" {
 		return fmt.Errorf("self-update is not supported on Windows; download the new zip from https://github.com/%s/releases", repoSlug)
 	}
-	fmt.Println("Update claude-pool")
-	fmt.Println("------------------")
+	printBanner("Claude update", "Accounts and settings are kept.")
 	fmt.Println("[1/3] Checking latest release...")
 	latest, err := latestRelease()
 	if err != nil {

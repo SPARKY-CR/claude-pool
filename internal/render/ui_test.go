@@ -31,3 +31,15 @@ func TestMaskSecret(t *testing.T) {
 		t.Fatalf("bad mask: %s", got)
 	}
 }
+
+func TestPaletteForShared(t *testing.T) {
+	if PaletteFor("full", true) != Styles["full"] {
+		t.Fatal("configured style must win on every screen")
+	}
+	if PaletteFor("bogus", true) != Styles["warm"] {
+		t.Fatal("unknown style must fall back to warm")
+	}
+	if PaletteFor("full", false) != (Palette{}) {
+		t.Fatal("no color means empty palette")
+	}
+}

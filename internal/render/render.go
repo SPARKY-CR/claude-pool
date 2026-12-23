@@ -22,6 +22,19 @@ var Themes = map[string]Palette{
 	"off":   {},
 }
 
+// PaletteFor is the one palette every screen uses (chat, setup,
+// serve, accounts, limits): the configured style, warm by default,
+// so colors never differ between screens.
+func PaletteFor(style string, color bool) Palette {
+	if !color {
+		return Palette{}
+	}
+	if p, ok := Styles[style]; ok {
+		return p
+	}
+	return Styles["warm"]
+}
+
 const Reset = "\x1b[0m"
 const Bold = "\x1b[1m"
 

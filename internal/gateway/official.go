@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"claude/internal/config"
+	"claude/internal/netutil"
 	"claude/internal/transport"
 )
 
@@ -102,7 +103,7 @@ func (s *Server) officialCall(ctx context.Context, req gwRequest) (Result, error
 	if client == nil {
 		// No client Timeout: the completion context (upstream
 		// timeout + client disconnect) bounds this call.
-		client = &http.Client{}
+		client = &http.Client{Transport: &http.Transport{ForceAttemptHTTP2: true, DialContext: netutil.DialContext}}
 	}
 	resp, err := client.Do(httpReq)
 	if err != nil {

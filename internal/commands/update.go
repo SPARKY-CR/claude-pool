@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"claude/internal/netutil"
 )
 
 const (
@@ -105,7 +107,7 @@ func latestRelease() (string, error) {
 }
 
 func downloadText(url string) (string, error) {
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{ForceAttemptHTTP2: true, DialContext: netutil.DialContext}}
 	resp, err := client.Get(url)
 	if err != nil {
 		return "", err

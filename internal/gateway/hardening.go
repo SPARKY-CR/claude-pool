@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"claude/internal/config"
+	"claude/internal/netutil"
 	"claude/internal/transport"
 )
 
@@ -177,7 +178,7 @@ func (s *Server) probeSidecar(ctx context.Context, base string) bool {
 	if err != nil {
 		return false
 	}
-	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true, DialContext: netutil.DialContext}}
 	resp, err := client.Do(req)
 	if err != nil {
 		return false

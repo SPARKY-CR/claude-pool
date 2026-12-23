@@ -17,12 +17,13 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
 	"claude/internal/config"
+	"claude/internal/netutil"
 )
 
 const BaseURL = "https://claude.ai"
+
 // DefaultUA must match the sidecar's pinned impersonate target
 // (impersonate_proxy.py DEFAULT_IMPERSONATE). Claiming Chrome/131
 // over a chrome154 TLS/HTTP2 fingerprint is a mismatch Cloudflare
@@ -157,8 +158,7 @@ func socksDial(proxyURL *url.URL, remoteDNS bool) func(ctx context.Context, netw
 			return nil, err
 		}
 		port, _ := strconv.Atoi(portStr)
-		d := net.Dialer{Timeout: 20 * time.Second}
-		conn, err := d.DialContext(ctx, "tcp", proxyURL.Host)
+		conn, err := netutil.DialContext(ctx, "tcp", proxyURL.Host)
 		if err != nil {
 			return nil, err
 		}
@@ -196,7 +196,7 @@ func socksDial(proxyURL *url.URL, remoteDNS bool) func(ctx context.Context, netw
 		} else if remoteDNS {
 			req = append([]byte{5, 1, 0, 3, byte(len(host))}, host...)
 		} else {
-			ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", host)
+			ips, err := netutil.LookupIP(ctx, "ip4", host)
 			if err != nil || len(ips) == 0 {
 				return fail(fmt.Errorf("dns failed"))
 			}
@@ -230,7 +230,7 @@ func socksDial(proxyURL *url.URL, remoteDNS bool) func(ctx context.Context, netw
 }
 
 func httpClient(proxy string) (*http.Client, error) {
-	tr := &http.Transport{ForceAttemptHTTP2: true}
+	tr := &http.Transport{ForceAttemptHTTP2: true, DialContext: netutil.DialContext}
 	if proxy != "" {
 		if !ValidProxy(proxy) {
 			return nil, &Error{Msg: "Error: bad proxy address. Use socks5h://127.0.0.1:1080 or http://host:port."}

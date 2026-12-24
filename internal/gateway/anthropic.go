@@ -68,6 +68,21 @@ func anSystemText(raw json.RawMessage) string {
 	return strings.Join(parts, "\n")
 }
 
+// thinkingEffort maps an Anthropic thinking budget to a web effort
+// level. A missing or non-positive budget (adaptive thinking without
+// a budget) means "let the model decide", so it maps to the medium
+// default rather than low; only an explicit small budget is low.
+func thinkingEffort(budgetTokens int) string {
+	switch {
+	case budgetTokens >= 16000:
+		return "high"
+	case budgetTokens >= 4000, budgetTokens <= 0:
+		return "medium"
+	default:
+		return "low"
+	}
+}
+
 func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeAPIError(w, r, 405, "invalid_request_error", "Method not allowed.")
@@ -131,14 +146,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Thinking != nil && (req.Thinking.Type == "enabled" || req.Thinking.Type == "adaptive") {
 		think = true
-		switch {
-		case req.Thinking.BudgetTokens >= 16000:
-			effort = "high"
-		case req.Thinking.BudgetTokens >= 4000:
-			effort = "medium"
-		default:
-			effort = "low"
-		}
+		effort = thinkingEffort(req.Thinking.BudgetTokens)
 	}
 	model := req.Model
 	if model == "" {

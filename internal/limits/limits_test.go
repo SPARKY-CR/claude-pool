@@ -248,3 +248,21 @@ func TestPacerCooldownQueuesAfter429(t *testing.T) {
 		t.Fatalf("cooldown wait %v want 30s", w)
 	}
 }
+
+func TestPacerEstimateWithoutReserving(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	p := &Pacer{Initial: 2 * time.Second, Min: 0, Max: 60 * time.Second, Enabled: true,
+		Now:   func() time.Time { return now },
+		Sleep: func(ctx context.Context, d time.Duration) error { now = now.Add(d); return nil }}
+	p.ObserveSized("a|sonnet", "success", 45000) // 20s floor
+	if got := p.Estimate("a|sonnet"); got != 20*time.Second {
+		t.Fatalf("estimate %v want 20s", got)
+	}
+	if got := p.Estimate("b|sonnet"); got != 0 {
+		t.Fatalf("fresh account estimate %v want 0", got)
+	}
+	now = now.Add(25 * time.Second)
+	if got := p.Estimate("a|sonnet"); got != 0 {
+		t.Fatalf("estimate after spacing %v want 0", got)
+	}
+}

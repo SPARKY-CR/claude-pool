@@ -10,6 +10,37 @@ through a local transcript, semantic summaries and Claude Projects.
 > owner's direction. Uses unofficial claude.ai web endpoints; they
 > may change at any time. See SECURITY.md.
 
+## Quick start (3 steps)
+
+```sh
+# 1. Install (Linux / Termux / macOS)
+curl -fsSL https://raw.githubusercontent.com/SPARKY-CR/claude-pool/main/install.sh | bash
+# 2. Add your account (paste the sessionKey cookie; input is hidden,
+#    no account name is asked -- it is saved by its email)
+claude setup
+# 3. Chat, or serve the local API for other agents
+claude          # terminal chat
+claude serve    # OpenAI/Anthropic API on http://127.0.0.1:8787
+```
+
+Add more accounts with `claude setup` again; they rotate
+automatically. `claude accounts` shows each account's email,
+health and limit windows. `claude update` self-updates (accounts
+kept); every push to `main` auto-releases a new version.
+
+Termux notes: the installer picks the Android build automatically.
+The optional browser-fingerprint sidecar (helps when Cloudflare
+blocks direct requests) needs Python + `curl_cffi`; enable it in
+one command, or let the installer do it:
+
+```sh
+pkg install python && pip install --pre curl_cffi
+# or: curl -fsSL https://raw.githubusercontent.com/SPARKY-CR/claude-pool/main/install.sh | INSTALL_SIDECAR=1 bash
+```
+
+On a phone, keep WARP off inside the tool and use the WARP app VPN
+if direct requests are blocked (see the WARP section below).
+
 ## Install (one line, Linux / Termux / macOS)
 
 ```sh
@@ -70,7 +101,7 @@ browser-fingerprint sidecar (`lib/impersonate_proxy.py`, needs Python +
 
 Build from source: `bash ci/build.sh` cross-compiles every platform
 into `dist/` with checksums. CI does the same on GitHub Actions and
-publishes release archives on version tags.
+auto-releases on every push to main.
 
 ---
 
@@ -370,15 +401,22 @@ that still got a 429, success rate by gap and by input size,
 recommended spacing and a confidence level that grows with samples.
 Read it with `./claude limits` or `GET /v1/limits`.
 
-Sends are paced per account (requests queue for their slot instead
-of failing): initial spacing 20s (a success followed by a 429 at
-18s is what we measured), widening x1.5 + 10s after each 429 up to
-300s, relaxing 15% after every 5 consecutive successes down to an
-8s floor (`pacing=off`, `pacing_initial_seconds`,
-`pacing_min_seconds`, `pacing_max_seconds` / `CLAUDE_PACING*`).
-A short 429 (Retry-After absent or <= 60s) never marks the account
-limited; with no other healthy account to fail over to, the
-gateway retries it internally after 5s, 15s, 45s (honoring a longer
+Sends are paced per account and model family: initial spacing 2s,
+a modest large-context floor (12s/15s/20s by effective size),
+widening after a real 429 (30s quiet cooldown, spacing capped at
+60s), relaxing 50% per success toward the floor (`pacing=off`,
+`pacing_initial_seconds`, `pacing_min_seconds`,
+`pacing_max_seconds` / `CLAUDE_PACING*`). A request never queues
+behind a long learned wait when another healthy account can send
+now: ready-account dispatch prefers it (affinity switches only
+past a 15s wait, since switching costs a recap). Measured live
+2026-12-24 with four accounts: four parallel small requests
+finished in 2.4-4.4s; before ready-account dispatch a sequential
+small request could wait ~25s behind a near-limit account's 60s
+spacing. A short 429 (Retry-After absent or <= 60s) never marks
+the account limited; with no other healthy account to fail over
+to, the gateway retries it internally after 30s, then 60s
+(honoring a longer
 Retry-After; `rate_limit_retry_seconds` / `CLAUDE_429_RETRY_SECONDS`,
 `off` disables) before answering 429, so the agent does not sleep
 minutes on a burst limit. The sidecar passes through every

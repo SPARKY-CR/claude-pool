@@ -469,6 +469,39 @@ func (p *Pacer) Spacings() map[string]float64 {
 	return out
 }
 
+// Estimate reports how long Wait would block right now, without
+// reserving a slot. The pool uses it to prefer a ready account
+// over queueing behind a long learned spacing (live 2026-12-24:
+// a near-limit account with 60s spacing was picked first and a
+// tiny request waited 25s before failing over to a free account).
+func (p *Pacer) Estimate(account string) time.Duration {
+	if p == nil || !p.Enabled {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.initLocked()
+	spacing := p.Initial
+	if s, ok := p.spacing[account]; ok {
+		spacing = s
+	}
+	now := p.now()
+	slot := now
+	base, ok := p.success[account]
+	if !ok {
+		base, ok = p.last[account]
+	}
+	if ok {
+		if earliest := base.Add(spacing); earliest.After(now) {
+			slot = earliest
+		}
+	}
+	if cd, ok := p.cool[account]; ok && cd.After(slot) {
+		slot = cd
+	}
+	return slot.Sub(now)
+}
+
 // Wait reserves the account's next send slot and waits until it.
 // Concurrent requests queue in reservation order. Returns how long
 // it waited. The first send on an account never waits.

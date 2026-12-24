@@ -530,6 +530,33 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 		} else {
 			account = pool.Pick(tried)
 		}
+		// Ready-account dispatch: never queue behind a long
+		// learned pacing wait when another healthy account can
+		// send now (live 2026-12-24: 60s spacing on a near-limit
+		// account made a tiny request wait 25s, then fail over).
+		// Affinity keeps a higher bar: switching costs a recap.
+		if account != "" && s.Pacer != nil {
+			threshold := 3 * time.Second
+			if pickReason == "affinity" {
+				threshold = 15 * time.Second
+			}
+			if s.Pacer.Estimate(paceKey(account, webModel)) > threshold {
+				best, bestWait := "", threshold
+				for _, cand := range pool.Order() {
+					if cand == account || tried[cand] || accounts.IsInvalid(cand) ||
+						accounts.LimitedUntil(cand) > time.Now().Unix() ||
+						(len(modelEnabled) > 0 && !modelEnabled[cand]) {
+						continue
+					}
+					if w := s.Pacer.Estimate(paceKey(cand, webModel)); w <= bestWait {
+						best, bestWait = cand, w
+					}
+				}
+				if best != "" {
+					account, pickReason = best, "ready_account"
+				}
+			}
+		}
 		// Limited accounts being skipped, with reset + source, so
 		// a stale-mark skip is visible in the log.
 		var skipped []string

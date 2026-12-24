@@ -73,9 +73,17 @@ main() {
   download "https://github.com/${REPO}/releases/download/${version}/SHA256SUMS.txt" "$TMP_DIR/SHA256SUMS.txt"
 
   step 3 "Verifying checksum"
-  (cd "$TMP_DIR" && grep " ${archive}\$" SHA256SUMS.txt | sha256sum -c - >/dev/null) || {
-    echo "Checksum verification failed; not installing." >&2; exit 1
-  }
+  if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$TMP_DIR" && grep " ${archive}\$" SHA256SUMS.txt | sha256sum -c - >/dev/null) || {
+      echo "Checksum verification failed; not installing." >&2; exit 1
+    }
+  elif command -v shasum >/dev/null 2>&1; then
+    (cd "$TMP_DIR" && grep " ${archive}\$" SHA256SUMS.txt | shasum -a 256 -c - >/dev/null) || {
+      echo "Checksum verification failed; not installing." >&2; exit 1
+    }
+  else
+    echo "No sha256sum/shasum found; cannot verify download." >&2; exit 1
+  fi
   echo "Checksum OK"
 
   tar -xzf "$TMP_DIR/$archive" -C "$TMP_DIR"
@@ -119,8 +127,16 @@ main() {
   # curl_cffi exist; say exactly how to enable it when they don't.
   if command -v python3 >/dev/null 2>&1 && python3 -c 'import curl_cffi' >/dev/null 2>&1; then
     echo "Sidecar: ready (auto-starts with chat/accounts/serve)"
+  elif [ "${INSTALL_SIDECAR:-}" = "1" ] && { [ -n "${TERMUX_VERSION:-}" ] || [ -d /data/data/com.termux ]; }; then
+    # Opt-in only: never install packages without being asked.
+    echo "Sidecar: installing Python + curl_cffi (INSTALL_SIDECAR=1)..."
+    pkg install -y python && pip install --pre curl_cffi \
+      && echo "Sidecar: ready (auto-starts with chat/accounts/serve)" \
+      || echo "Sidecar: install failed; chat still works direct. Retry: pkg install python && pip install --pre curl_cffi"
   elif [ -n "${TERMUX_VERSION:-}" ] || [ -d /data/data/com.termux ]; then
-    echo "Sidecar: off (optional). Enable: pkg install python && pip install --pre curl_cffi"
+    echo "Sidecar: off (optional, helps when Cloudflare blocks direct requests)."
+    echo "  Enable in one command: pkg install python && pip install --pre curl_cffi"
+    echo "  Or reinstall with:     curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | INSTALL_SIDECAR=1 bash"
   else
     echo "Sidecar: off (optional). Enable: pip install curl_cffi"
   fi

@@ -84,7 +84,7 @@ func Limits() error {
 			fmt.Printf("  Retry-After    %v seconds (as sent by Claude)\n", st.RetryAfterSeen)
 		}
 		if len(st.LastLimitWindows) > 0 {
-			loc := time.FixedZone("IRST", 3*3600+1800) // Asia/Tehran, no tzdata needed
+			loc := time.Local // the user's own zone, not hard-coded Tehran (C-26)
 			fmt.Printf("  Claude windows (message_limit, %s):\n", st.LastLimitAt)
 			for _, w := range st.LastLimitWindows {
 				reset := "unknown"

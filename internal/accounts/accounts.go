@@ -140,20 +140,39 @@ func MarkLimitedWithSource(name string, until int64, source string) {
 	if source == "" {
 		source = "unknown"
 	}
-	config.SetMany(map[string]string{
+	config.LogSaveError("limited mark for "+name, config.SetMany(map[string]string{
 		"limited_until_" + name:     strconv.FormatInt(until, 10),
 		"limited_source_" + name:    source,
 		"limited_marked_at_" + name: strconv.FormatInt(time.Now().Unix(), 10),
-	})
+	}))
 }
 
 // ClearLimited removes a limited mark and its metadata.
 func ClearLimited(name string) {
-	config.SetMany(map[string]string{
+	config.LogSaveError("clearing limited mark for "+name, config.SetMany(map[string]string{
 		"limited_until_" + name:     "",
 		"limited_source_" + name:    "",
 		"limited_marked_at_" + name: "",
-	})
+	}))
+}
+
+// clearLimitedIf clears the mark only if it is still the exact
+// mark observed (same until, already passed). The compare and
+// the clear happen inside one locked config update, so a fresh
+// mark written by another process between Pick's read and this
+// clear is never erased (C-21).
+func clearLimitedIf(name string, until, now int64) {
+	config.LogSaveError("clearing limited mark for "+name, config.Update(func(cur map[string]string) map[string]string {
+		curUntil, _ := strconv.ParseInt(cur["limited_until_"+name], 10, 64)
+		if curUntil != until || curUntil > now {
+			return nil // a newer mark replaced the observed one
+		}
+		return map[string]string{
+			"limited_until_" + name:     "",
+			"limited_source_" + name:    "",
+			"limited_marked_at_" + name: "",
+		}
+	}))
 }
 
 // MarkUsed records name as most recently used. The counter bump and
@@ -161,18 +180,18 @@ func ClearLimited(name string) {
 // CLI and gateway processes cannot hand out the same sequence number
 // or lose each other's pool state.
 func MarkUsed(name string) {
-	config.Update(func(cur map[string]string) map[string]string {
+	config.LogSaveError("pool position for "+name, config.Update(func(cur map[string]string) map[string]string {
 		c, _ := strconv.Atoi(cur["pool_seq_counter"])
 		c++
 		return map[string]string{
 			"pool_seq_counter": strconv.Itoa(c),
 			"pool_seq_" + name: strconv.Itoa(c),
 		}
-	})
+	}))
 }
 func MarkPosition(name string) {
 	others := transport.ListAccounts()
-	config.Update(func(cur map[string]string) map[string]string {
+	config.LogSaveError("pool position for "+name, config.Update(func(cur map[string]string) map[string]string {
 		changes := map[string]string{"pool_seq_" + name: "0"}
 		for _, other := range others {
 			if other != name {
@@ -182,7 +201,7 @@ func MarkPosition(name string) {
 			}
 		}
 		return changes
-	})
+	}))
 }
 
 // Pick returns the least-recently-used healthy account not in tried.
@@ -201,7 +220,7 @@ func (p *Pool) Pick(tried map[string]bool) string {
 			continue
 		}
 		if until > 0 {
-			ClearLimited(cand) // reset passed; account rejoins
+			clearLimitedIf(cand, until, now) // reset passed; account rejoins
 		}
 		s := seq(cand)
 		if best == "" || s < bestSeq {

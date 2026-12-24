@@ -17,7 +17,7 @@ func SetEmail(name, email string) {
 	if name == "" || email == "" {
 		return
 	}
-	config.Set("account_email_"+name, email)
+	config.LogSaveError("account email for "+name, config.Set("account_email_"+name, email))
 }
 
 // NameForEmail finds an existing saved account with this email.

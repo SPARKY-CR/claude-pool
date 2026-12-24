@@ -9,11 +9,17 @@ import (
 )
 
 type oaMessage struct {
-	Role       string          `json:"role"`
-	Content    json.RawMessage `json:"content"`
-	ToolCalls  []oaToolCall    `json:"tool_calls"`
-	ToolCallID string          `json:"tool_call_id"`
-	Name       string          `json:"name"`
+	Role      string          `json:"role"`
+	Content   json.RawMessage `json:"content"`
+	ToolCalls []oaToolCall    `json:"tool_calls"`
+	// Legacy function calling: assistant carries function_call,
+	// the result message carries name (no tool_call_id).
+	FunctionCall *struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function_call"`
+	ToolCallID string `json:"tool_call_id"`
+	Name       string `json:"name"`
 }
 
 type oaToolCall struct {
@@ -31,6 +37,8 @@ type oaRequest struct {
 	Stream          bool            `json:"stream"`
 	Tools           []oaTool        `json:"tools"`
 	ToolChoice      json.RawMessage `json:"tool_choice"`
+	MaxTokens       int             `json:"max_tokens"`
+	MaxCompletion   int             `json:"max_completion_tokens"`
 	ReasoningEffort string          `json:"reasoning_effort"`
 	Reasoning       *struct {
 		Effort string `json:"effort"`
@@ -121,11 +129,24 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			}
 			system += contentText(m.Content)
 		case "tool", "function":
-			turns = append(turns, Turn{Role: "tool", Text: contentText(m.Content), CallID: m.ToolCallID})
+			callID := m.ToolCallID
+			if callID == "" {
+				// Legacy role:"function" results name the
+				// function instead of carrying a call id; use
+				// the name so the result stays linked to the
+				// call instead of rendering "(id )".
+				callID = m.Name
+			}
+			turns = append(turns, Turn{Role: "tool", Text: contentText(m.Content), CallID: callID})
 		case "assistant":
 			t := Turn{Role: "assistant", Text: contentText(m.Content)}
 			for _, c := range m.ToolCalls {
 				t.Calls = append(t.Calls, ToolCall{ID: c.ID, Name: c.Function.Name, Arguments: c.Function.Arguments})
+			}
+			if m.FunctionCall != nil && m.FunctionCall.Name != "" {
+				// Synthetic id = function name, matching the
+				// legacy result message's name above.
+				t.Calls = append(t.Calls, ToolCall{ID: m.FunctionCall.Name, Name: m.FunctionCall.Name, Arguments: m.FunctionCall.Arguments})
 			}
 			turns = append(turns, t)
 		default:
@@ -149,8 +170,12 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	id := "chatcmpl-" + transportlessID()
 	created := time.Now().Unix()
 
+	maxTokens := req.MaxTokens
+	if maxTokens <= 0 {
+		maxTokens = req.MaxCompletion
+	}
 	gw := gwRequest{System: system, Tools: tools, ToolChoice: oaToolChoice(req.ToolChoice),
-		Turns: turns, Model: model, RequestedModel: requestedOrDash(req.Model), Effort: effort, SessionID: sessionHeader(r)}
+		Turns: turns, Model: model, RequestedModel: requestedOrDash(req.Model), Effort: effort, MaxTokens: maxTokens, SessionID: sessionHeader(r)}
 	if !req.Stream {
 		out, err := s.complete(r.Context(), gw, nil)
 		if err != nil {

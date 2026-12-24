@@ -146,7 +146,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	id := "msg_" + transportlessID()
 	gw := gwRequest{System: anSystemText(req.System), Tools: tools, ToolChoice: choice,
-		Turns: turns, Model: model, RequestedModel: requestedOrDash(req.Model), Effort: effort, SessionID: sessionHeader(r)}
+		Turns: turns, Model: model, RequestedModel: requestedOrDash(req.Model), Effort: effort, MaxTokens: req.MaxTokens, SessionID: sessionHeader(r)}
 	usage := func(out outcome) map[string]any {
 		return map[string]any{
 			"input_tokens":                estimateTokens(out.PromptSent),
@@ -225,10 +225,14 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 			"usage": map[string]any{"input_tokens": 0, "output_tokens": 0},
 		}})
 	}
-	// Stream text live only when no tools: tool protocol must not leak.
+	// Stream text live only when no tools and no thinking was
+	// requested: tool protocol must not leak, and a thinking
+	// block (known only once the reply completes) must precede
+	// the text block, which live text at index 0 would preclude
+	// -- it was silently dropped from the stream.
 	textIndex := -1
 	var onText func(string)
-	if len(tools) == 0 {
+	if len(tools) == 0 && !think {
 		onText = func(t string) {
 			begin()
 			if textIndex < 0 {
@@ -263,9 +267,35 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	if textIndex >= 0 {
 		event("content_block_stop", map[string]any{"type": "content_block_stop", "index": 0})
 	} else {
+		// Emit the Anthropic streaming shape: an empty start
+		// block, then deltas carrying the content, then stop.
+		// Sending the full block in content_block_start alone
+		// leaves SDK accumulators that build text/input only
+		// from deltas with empty content.
 		for i, b := range content {
+			block, _ := b.(map[string]any)
+			start := map[string]any{"type": block["type"]}
+			var delta map[string]any
+			switch block["type"] {
+			case "thinking":
+				start["thinking"] = ""
+				start["signature"] = ""
+				delta = map[string]any{"type": "thinking_delta", "thinking": block["thinking"]}
+			case "tool_use":
+				start["id"] = block["id"]
+				start["name"] = block["name"]
+				start["input"] = map[string]any{}
+				raw, _ := json.Marshal(block["input"])
+				delta = map[string]any{"type": "input_json_delta", "partial_json": string(raw)}
+			default: // text
+				start["text"] = ""
+				delta = map[string]any{"type": "text_delta", "text": block["text"]}
+			}
 			event("content_block_start", map[string]any{
-				"type": "content_block_start", "index": i, "content_block": b,
+				"type": "content_block_start", "index": i, "content_block": start,
+			})
+			event("content_block_delta", map[string]any{
+				"type": "content_block_delta", "index": i, "delta": delta,
 			})
 			event("content_block_stop", map[string]any{"type": "content_block_stop", "index": i})
 		}

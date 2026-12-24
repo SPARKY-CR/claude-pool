@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 
 	"claude/internal/config"
@@ -65,13 +66,13 @@ func (s *Server) officialCall(ctx context.Context, req gwRequest) (Result, error
 	if key == "" {
 		return Result{}, fmt.Errorf("official fallback: no ANTHROPIC_API_KEY configured")
 	}
-	model := req.Model
-	if model == "" {
-		model = Models[0]
+	maxTokens := req.MaxTokens
+	if maxTokens <= 0 {
+		maxTokens = 4096
 	}
 	payload := map[string]any{
-		"model":      model,
-		"max_tokens": 4096,
+		"model":      officialModel(req),
+		"max_tokens": maxTokens,
 		"messages":   officialMessages(req.Turns),
 	}
 	if strings.TrimSpace(req.System) != "" {
@@ -155,6 +156,63 @@ func (s *Server) officialCall(ctx context.Context, req gwRequest) (Result, error
 	}
 	res.Text = strings.TrimSpace(res.Text)
 	return res, nil
+}
+
+// officialModel picks the model id sent to api.anthropic.com. An
+// explicit official_model config / CLAUDE_OFFICIAL_MODEL wins.
+// A client-requested id is passed through (agents send API-style
+// ids), unless it is one of the claude.ai web-catalog ids, which
+// the official API does not know; those -- and the defaulted
+// web model when the client sent none -- map by family to the
+// current API alias for that family.
+func officialModel(req gwRequest) string {
+	if v := strings.TrimSpace(os.Getenv("CLAUDE_OFFICIAL_MODEL")); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(config.Get("official_model")); v != "" {
+		return v
+	}
+	requested := strings.TrimSpace(req.RequestedModel)
+	if requested != "" && requested != "-" && !isWebCatalogModel(requested) {
+		return requested
+	}
+	family := strings.ToLower(requested + " " + req.Model)
+	switch {
+	case strings.Contains(family, "opus"):
+		return "claude-opus-4-5"
+	case strings.Contains(family, "haiku"):
+		return "claude-haiku-4-5"
+	default:
+		return "claude-sonnet-4-5"
+	}
+}
+
+// isWebCatalogModel reports whether id is a claude.ai catalog id
+// (the built-in fallback list; live catalog ids share the
+// claude-<family>-<major>-<minor> shape with no date suffix, so
+// also match that shape when it is not a known API alias).
+func isWebCatalogModel(id string) bool {
+	for _, m := range Models {
+		if id == m {
+			return true
+		}
+	}
+	// claude-sonnet-5-6 style: family + two numeric parts and
+	// nothing else. API aliases (claude-sonnet-4-5) share the
+	// shape, so only treat versions beyond the API aliases
+	// above as web ids.
+	parts := strings.Split(id, "-")
+	if len(parts) == 4 && parts[0] == "claude" {
+		switch parts[1] {
+		case "opus", "sonnet", "haiku":
+			major, err1 := strconv.Atoi(parts[2])
+			minor, err2 := strconv.Atoi(parts[3])
+			if err1 == nil && err2 == nil {
+				return major > 4 || (major == 4 && minor > 5)
+			}
+		}
+	}
+	return false
 }
 
 // officialMessages converts normalized turns to Anthropic messages,

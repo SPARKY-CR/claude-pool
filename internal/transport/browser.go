@@ -76,7 +76,7 @@ func completionPayload(prompt string, opts SendOptions, newConv bool) []byte {
 		fields = append(fields, orderedField{"parent_message_uuid", opts.Parent})
 	}
 	fields = append(fields,
-		orderedField{"timezone", "Asia/Tehran"},
+		orderedField{"timezone", localTimezone()},
 		orderedField{"locale", "en-US"},
 	)
 	if model != "" {
@@ -194,16 +194,101 @@ func (c *Client) clientBuild(ctx context.Context) (string, string) {
 	return sha, stamp
 }
 
-// deviceID is a stable per-install id, like the browser's.
+// localTimezone is the IANA name sent in the completion payload.
+// It used to be hard-coded to Asia/Tehran for every user, which is
+// both wrong elsewhere and a fingerprint that conflicts with the
+// egress IP/locale (C-26). Resolution order: CLAUDE_TIMEZONE env,
+// "timezone" config key, TZ env, the local zone's own name, the
+// /etc/localtime symlink target. If none yields a name, a +03:30
+// offset still maps to Asia/Tehran (the historical default, and
+// the only common zone at that offset year-round); anything else
+// falls back to UTC rather than claiming Tehran.
+func localTimezone() string {
+	if v := os.Getenv("CLAUDE_TIMEZONE"); validZoneName(v) {
+		return v
+	}
+	if v := config.Get("timezone"); validZoneName(v) {
+		return v
+	}
+	link := ""
+	if target, err := os.Readlink("/etc/localtime"); err == nil {
+		link = target
+	}
+	_, offset := time.Now().Zone()
+	return timezoneName(os.Getenv("TZ"), time.Local.String(), link, offset)
+}
+
+// validZoneName reports whether v is a loadable IANA zone name.
+func validZoneName(v string) bool {
+	if v == "" || v == "Local" {
+		return false
+	}
+	_, err := time.LoadLocation(v)
+	return err == nil
+}
+
+// timezoneName is the pure part of localTimezone, split for tests.
+func timezoneName(tzEnv, localName, localtimeLink string, offsetSeconds int) string {
+	if v := strings.TrimPrefix(tzEnv, ":"); validZoneName(v) {
+		return v
+	}
+	if validZoneName(localName) {
+		return localName
+	}
+	if i := strings.Index(localtimeLink, "zoneinfo/"); i >= 0 {
+		if v := localtimeLink[i+len("zoneinfo/"):]; validZoneName(v) {
+			return v
+		}
+	}
+	if offsetSeconds == 3*3600+1800 {
+		return "Asia/Tehran"
+	}
+	return "UTC"
+}
+
+var (
+	deviceMu sync.Mutex
+	device   string
+)
+
+// deviceID is a stable per-install id, like the browser's. The
+// read-then-create is serialised in-process and the file is
+// created with O_EXCL, so concurrent first calls (or two
+// processes) converge on one id instead of each minting its own
+// and the last write winning (C-36).
 func deviceID() string {
+	deviceMu.Lock()
+	defer deviceMu.Unlock()
+	if device != "" {
+		return device
+	}
 	path := filepath.Join(config.Home(), ".claude_device_id")
-	if b, err := os.ReadFile(path); err == nil {
-		if id := strings.TrimSpace(string(b)); id != "" {
+	read := func() string {
+		if b, err := os.ReadFile(path); err == nil {
+			return strings.TrimSpace(string(b))
+		}
+		return ""
+	}
+	if id := read(); id != "" {
+		device = id
+		return id
+	}
+	id := UUID()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err == nil {
+		if f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600); err == nil {
+			_, _ = f.WriteString(id + "\n")
+			_ = f.Close()
+			device = id
 			return id
 		}
 	}
-	id := UUID()
-	_ = config.WritePrivate(path, []byte(id+"\n"))
+	// Lost the create race (or the dir is unwritable): prefer
+	// whatever is on disk now; only keep our id if still nothing.
+	if existing := read(); existing != "" {
+		device = existing
+		return existing
+	}
+	device = id
 	return id
 }
 

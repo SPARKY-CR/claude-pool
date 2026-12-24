@@ -297,6 +297,15 @@ type projectCacheEntry struct {
 	at   time.Time
 }
 
+// projectFlightCall is one in-flight ensureProject; waiters share
+// its result instead of running EnsureProject again.
+type projectFlightCall struct {
+	done   chan struct{}
+	uuid   string
+	seeded bool
+	err    error
+}
+
 // ensureProject returns the project UUID for this account/header,
 // using the per-server cache so steady-state requests make no
 // project API calls. Cache entries expire (deleted/renamed
@@ -310,15 +319,51 @@ func (s *Server) ensureProject(ctx context.Context, account, header, hash string
 		return "", false, err
 	}
 	key := account + "|" + hash
-	s.mu.Lock()
-	if s.projectCache == nil {
-		s.projectCache = map[string]projectCacheEntry{}
+	// Single-flight per key: concurrent first requests for the
+	// same account+header share one EnsureProject instead of each
+	// listing/creating projects (duplicates against the free
+	// project limit) and re-seeding the header doc.
+	for {
+		s.mu.Lock()
+		if s.projectCache == nil {
+			s.projectCache = map[string]projectCacheEntry{}
+		}
+		cached, ok := s.projectCache[key]
+		if ok && cached.uuid != "" && time.Since(cached.at) < projectCacheTTL {
+			s.mu.Unlock()
+			return cached.uuid, false, nil
+		}
+		if s.projectFlight == nil {
+			s.projectFlight = map[string]*projectFlightCall{}
+		}
+		if flight, flying := s.projectFlight[key]; flying {
+			s.mu.Unlock()
+			select {
+			case <-flight.done:
+				if flight.err == nil && flight.uuid != "" {
+					return flight.uuid, false, nil
+				}
+				continue // leader failed; retry (maybe as leader)
+			case <-ctx.Done():
+				return "", false, ctx.Err()
+			}
+		}
+		flight := &projectFlightCall{done: make(chan struct{})}
+		s.projectFlight[key] = flight
+		s.mu.Unlock()
+		uuid, seeded, err := s.ensureProjectOnce(ctx, account, header, hash, key)
+		s.mu.Lock()
+		delete(s.projectFlight, key)
+		flight.uuid, flight.seeded, flight.err = uuid, seeded, err
+		close(flight.done)
+		s.mu.Unlock()
+		return uuid, seeded, err
 	}
-	cached, ok := s.projectCache[key]
-	s.mu.Unlock()
-	if ok && cached.uuid != "" && time.Since(cached.at) < projectCacheTTL {
-		return cached.uuid, false, nil
-	}
+}
+
+// ensureProjectOnce runs the actual EnsureProject + cache store.
+// Only the single-flight leader for the key calls it.
+func (s *Server) ensureProjectOnce(ctx context.Context, account, header, hash, key string) (string, bool, error) {
 	pr, isRunner := s.Runner.(ProjectRunner)
 	if !isRunner {
 		recordProjectHealth(account, hash[:8], runeLen(header), false, errNoProjectRunner)

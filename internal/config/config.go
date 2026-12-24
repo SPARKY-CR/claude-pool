@@ -8,6 +8,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -64,6 +65,20 @@ func Get(key string) string {
 	return ""
 }
 
+// Snapshot reads the whole config once. Callers that need many
+// keys (e.g. /list checking title_/hidden_ per conversation)
+// must use this instead of a Get per key, each of which re-reads
+// and re-parses the file (C-36).
+func Snapshot() map[string]string {
+	out := map[string]string{}
+	for _, r := range readRows() {
+		if _, seen := out[r.k]; !seen {
+			out[r.k] = r.v
+		}
+	}
+	return out
+}
+
 // Update applies fn to the current settings under the file lock and
 // writes the result atomically. fn receives a copy of all key=value
 // pairs and returns the pairs to change; an empty value deletes the
@@ -79,11 +94,20 @@ func Update(fn func(cur map[string]string) map[string]string) error {
 				cur[r.k] = r.v
 			}
 		}
-		changes := fn(cur)
-		for k, v := range changes {
-			if strings.ContainsAny(k, "=\n\r") || strings.ContainsAny(v, "\n\r") {
-				delete(changes, k)
+		// Copy: fn may return the caller's own map (SetMany
+		// does), and Update must never mutate it. Invalid
+		// keys/values are an error, not a silent drop: a
+		// dropped write looks saved and is not (C-23).
+		raw := fn(cur)
+		changes := make(map[string]string, len(raw))
+		for k, v := range raw {
+			if k == "" || strings.ContainsAny(k, "=\n\r") {
+				return fmt.Errorf("invalid config key %q", k)
 			}
+			if strings.ContainsAny(v, "\n\r") {
+				return fmt.Errorf("invalid config value for %q: newline not allowed", k)
+			}
+			changes[k] = v
 		}
 		if len(changes) == 0 {
 			return nil
@@ -133,6 +157,18 @@ func Set(key, value string) error {
 // SetMany writes several keys in one locked, atomic update.
 func SetMany(changes map[string]string) error {
 	return Update(func(map[string]string) map[string]string { return changes })
+}
+
+// LogSaveError reports a failed config write on stderr. State
+// writers that cannot return an error (pool/health marks, UI
+// settings) must route through here instead of discarding the
+// error: after a lock timeout the state is NOT saved, and the
+// user has to hear that instead of discovering it next run
+// (C-24). what names the state, e.g. "limited mark".
+func LogSaveError(what string, err error) {
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not save %s: %v\n", what, err)
+	}
 }
 
 // WritePrivate writes data to path atomically (tmp file in the same

@@ -588,10 +588,11 @@ func (p *Pacer) ObserveSized(account, outcome string, promptChars int) {
 }
 
 // Observe feeds one attempt outcome back into the spacing.
-// A 429 widens gently (x1.25 + 2s, capped) and is deduplicated
+// A 429 doubles the spacing (minimum 10s, capped at Max; when
+// the gap since the last success is known and larger, spacing
+// learns gap+5s instead) and is deduplicated
 // for 20s so in-gateway retries of one request cannot explode
-// the spacing. When the gap since the last success is known and
-// larger, spacing learns that real window. Every success relaxes
+// the spacing. Every success relaxes
 // spacing by 50% toward the floor (browser-shaped successes are
 // the ground truth) and moves the pacing base.
 func (p *Pacer) Observe(account, outcome string) {

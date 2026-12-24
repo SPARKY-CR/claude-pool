@@ -154,6 +154,66 @@ type storedState struct {
 	Sessions []*gwSession      `json:"sessions"`
 	Aux      map[string]string `json:"aux,omitempty"`
 	Orphans  map[string]string `json:"orphans,omitempty"`
+	// Tombstones for deleted aux/orphan convs (account -> conv
+	// ids), so merging another process's state does not
+	// resurrect a claimed/forgotten conversation. Older
+	// binaries ignore these fields.
+	DeletedAux     map[string][]string `json:"deleted_aux,omitempty"`
+	DeletedOrphans map[string][]string `json:"deleted_orphans,omitempty"`
+}
+
+// markDirtyLocked records a key/account this process changed, so
+// the save-time merge keeps this process's version. Caller holds s.mu.
+func (s *Server) markDirtyLocked(set *map[string]bool, key string) {
+	if *set == nil {
+		*set = map[string]bool{}
+	}
+	(*set)[key] = true
+}
+
+func (s *Server) addTombstoneLocked(set *map[string]map[string]bool, account, conv string) {
+	if *set == nil {
+		*set = map[string]map[string]bool{}
+	}
+	if (*set)[account] == nil {
+		(*set)[account] = map[string]bool{}
+	}
+	(*set)[account][conv] = true
+}
+
+func (s *Server) clearTombstoneLocked(set map[string]map[string]bool, account, conv string) {
+	if set[account] != nil {
+		delete(set[account], conv)
+	}
+}
+
+func tombstoneList(set map[string]map[string]bool) map[string][]string {
+	if len(set) == 0 {
+		return nil
+	}
+	out := map[string][]string{}
+	for account, convs := range set {
+		for conv := range convs {
+			out[account] = append(out[account], conv)
+		}
+		if len(out[account]) == 0 {
+			delete(out, account)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func readStoredState() storedState {
+	var stored storedState
+	b, err := os.ReadFile(sessionsPath())
+	if err != nil {
+		return stored
+	}
+	json.Unmarshal(b, &stored)
+	return stored
 }
 
 // loadSessionsLocked reads the persisted state once per Server.
@@ -165,22 +225,27 @@ func (s *Server) loadSessionsLocked() {
 	s.sessions = map[string]*gwSession{}
 	s.auxConvs = map[string]string{}
 	s.orphanConvs = map[string]string{}
-	b, err := os.ReadFile(sessionsPath())
-	if err != nil {
-		return
-	}
-	var stored storedState
-	if json.Unmarshal(b, &stored) != nil {
-		return
-	}
+	s.deletedAux = map[string]map[string]bool{}
+	s.deletedOrphans = map[string]map[string]bool{}
+	stored := readStoredState()
 	cutoff := time.Now().Add(-sessionTTL).Unix()
 	for _, sess := range stored.Sessions {
 		if sess != nil && sess.Key != "" && sess.UpdatedAt >= cutoff {
 			s.sessions[sess.Key] = sess
 		}
 	}
+	for account, convs := range stored.DeletedAux {
+		for _, conv := range convs {
+			s.addTombstoneLocked(&s.deletedAux, account, conv)
+		}
+	}
+	for account, convs := range stored.DeletedOrphans {
+		for _, conv := range convs {
+			s.addTombstoneLocked(&s.deletedOrphans, account, conv)
+		}
+	}
 	for account, conv := range stored.Aux {
-		if conv != "" {
+		if conv != "" && !s.deletedAux[account][conv] {
 			s.auxConvs[account] = conv
 		}
 	}
@@ -188,38 +253,102 @@ func (s *Server) loadSessionsLocked() {
 	// conversation whose first send failed may not exist server-side.
 }
 
-// saveSessionsLocked persists the map chmod 600 with TTL/cap pruning.
-// Caller holds s.mu.
-func (s *Server) saveSessionsLocked() {
+// mergeDiskStateLocked folds the on-disk state (possibly written
+// by a second gateway process since this process loaded) into
+// memory before saving, so saving does not silently overwrite
+// the other process's sessions/aux/orphans with this process's
+// stale copies. Entries this process changed since load/last
+// save (dirty) win; tombstoned aux/orphan convs stay deleted.
+// Caller holds s.mu and the file lock.
+func (s *Server) mergeDiskStateLocked(disk storedState) {
 	cutoff := time.Now().Add(-sessionTTL).Unix()
-	var list []*gwSession
-	for key, sess := range s.sessions {
-		if sess.UpdatedAt < cutoff {
-			delete(s.sessions, key)
+	for _, sess := range disk.Sessions {
+		if sess == nil || sess.Key == "" || sess.UpdatedAt < cutoff {
 			continue
 		}
-		list = append(list, sess)
-	}
-	sort.Slice(list, func(i, j int) bool { return list[i].UpdatedAt > list[j].UpdatedAt })
-	if len(list) > maxSessions {
-		for _, sess := range list[maxSessions:] {
-			delete(s.sessions, sess.Key)
+		if s.dirtySessions[sess.Key] {
+			continue
 		}
-		list = list[:maxSessions]
+		if cur := s.sessions[sess.Key]; cur == nil || sess.UpdatedAt >= cur.UpdatedAt {
+			s.sessions[sess.Key] = sess
+		}
 	}
-	b, err := json.Marshal(storedState{
-		Sessions: list,
-		Aux:      s.auxConvs,
-		Orphans:  s.orphanConvs,
-	})
-	if err != nil {
-		return
+	for account, convs := range disk.DeletedAux {
+		for _, conv := range convs {
+			s.addTombstoneLocked(&s.deletedAux, account, conv)
+		}
 	}
-	// Atomic write under a file lock, so a second gateway process
-	// cannot interleave a torn state file.
-	config.WithFileLock(sessionsPath(), func() error {
+	for account, convs := range disk.DeletedOrphans {
+		for _, conv := range convs {
+			s.addTombstoneLocked(&s.deletedOrphans, account, conv)
+		}
+	}
+	s.auxConvs = mergeConvMap(disk.Aux, s.auxConvs, s.dirtyAux, s.deletedAux)
+	s.orphanConvs = mergeConvMap(disk.Orphans, s.orphanConvs, s.dirtyOrphans, s.deletedOrphans)
+}
+
+// mergeConvMap: disk is the base (another process's newer state),
+// this process's dirty accounts overlay it, tombstones delete.
+func mergeConvMap(disk, mem map[string]string, dirty map[string]bool, deleted map[string]map[string]bool) map[string]string {
+	out := map[string]string{}
+	for account, conv := range disk {
+		if conv != "" && !deleted[account][conv] {
+			out[account] = conv
+		}
+	}
+	for account := range dirty {
+		if conv, ok := mem[account]; ok && conv != "" && !deleted[account][conv] {
+			out[account] = conv
+		} else {
+			delete(out, account)
+		}
+	}
+	return out
+}
+
+// saveSessionsLocked persists the map chmod 600 with TTL/cap
+// pruning. Under the file lock it first merges the current
+// on-disk state (see mergeDiskStateLocked), so two gateway
+// processes sharing the state file do not lose each other's
+// updates; the lock alone only prevented torn files.
+// Caller holds s.mu.
+func (s *Server) saveSessionsLocked() {
+	s.loadSessionsLocked()
+	err := config.WithFileLock(sessionsPath(), func() error {
+		s.mergeDiskStateLocked(readStoredState())
+		cutoff := time.Now().Add(-sessionTTL).Unix()
+		var list []*gwSession
+		for key, sess := range s.sessions {
+			if sess.UpdatedAt < cutoff {
+				delete(s.sessions, key)
+				continue
+			}
+			list = append(list, sess)
+		}
+		sort.Slice(list, func(i, j int) bool { return list[i].UpdatedAt > list[j].UpdatedAt })
+		if len(list) > maxSessions {
+			for _, sess := range list[maxSessions:] {
+				delete(s.sessions, sess.Key)
+			}
+			list = list[:maxSessions]
+		}
+		b, err := json.Marshal(storedState{
+			Sessions:       list,
+			Aux:            s.auxConvs,
+			Orphans:        s.orphanConvs,
+			DeletedAux:     tombstoneList(s.deletedAux),
+			DeletedOrphans: tombstoneList(s.deletedOrphans),
+		})
+		if err != nil {
+			return err
+		}
 		return config.WritePrivate(sessionsPath(), b)
 	})
+	if err == nil {
+		s.dirtySessions = nil
+		s.dirtyAux = nil
+		s.dirtyOrphans = nil
+	}
 }
 
 // sessionMatch is a tolerant continuation match.
@@ -435,6 +564,7 @@ func (s *Server) storeSessionLocked(req gwRequest, account, convID string, res R
 	if res.ParentUUID != "" {
 		parents[account] = res.ParentUUID
 	}
+	s.markDirtyLocked(&s.dirtySessions, key)
 	s.sessions[key] = &gwSession{
 		Key:             key,
 		Account:         account,
@@ -485,6 +615,8 @@ func (s *Server) recordOrphan(account, conv string) {
 	defer s.mu.Unlock()
 	s.loadSessionsLocked()
 	s.orphanConvs[account] = conv
+	s.markDirtyLocked(&s.dirtyOrphans, account)
+	s.clearTombstoneLocked(s.deletedOrphans, account, conv)
 	s.saveSessionsLocked()
 }
 
@@ -499,9 +631,13 @@ func (s *Server) forgetConv(account, conv string) {
 	s.loadSessionsLocked()
 	if s.auxConvs[account] == conv {
 		delete(s.auxConvs, account)
+		s.markDirtyLocked(&s.dirtyAux, account)
+		s.addTombstoneLocked(&s.deletedAux, account, conv)
 	}
 	if s.orphanConvs[account] == conv {
 		delete(s.orphanConvs, account)
+		s.markDirtyLocked(&s.dirtyOrphans, account)
+		s.addTombstoneLocked(&s.deletedOrphans, account, conv)
 	}
 	for key, sess := range s.sessions {
 		knownConv := sess.Convs[account] == conv
@@ -519,6 +655,7 @@ func (s *Server) forgetConv(account, conv string) {
 				cp.ParentUUID = ""
 			}
 			s.sessions[key] = cp
+			s.markDirtyLocked(&s.dirtySessions, key)
 		}
 	}
 	s.saveSessionsLocked()
@@ -533,6 +670,8 @@ func (s *Server) claimOrphan(account string) string {
 	conv := s.orphanConvs[account]
 	if conv != "" {
 		delete(s.orphanConvs, account)
+		s.markDirtyLocked(&s.dirtyOrphans, account)
+		s.addTombstoneLocked(&s.deletedOrphans, account, conv)
 		s.saveSessionsLocked()
 	}
 	return conv

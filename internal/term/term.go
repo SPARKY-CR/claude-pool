@@ -4,6 +4,7 @@ package term
 
 import (
 	"bufio"
+	"io"
 	"os"
 	"strings"
 )
@@ -74,12 +75,18 @@ func (e *Editor) ReadLine(prompt string) (string, error) {
 		return strings.TrimRight(line, "\r\n"), err
 	}
 	defer restore(os.Stdin, old)
+	// Bracketed paste: the terminal wraps pasted text in
+	// ESC[200~ ... ESC[201~, so a multi-line paste lands in the
+	// buffer as ONE message instead of firing one request per
+	// line (C-15). Disabled again on the way out.
+	os.Stdout.WriteString("\x1b[?2004h")
+	defer os.Stdout.WriteString("\x1b[?2004l")
 	os.Stdout.WriteString(prompt)
 	var buf []rune
 	pos := 0
 	histIdx := len(e.History)
 	redraw := func() {
-		os.Stdout.WriteString("\r\x1b[K" + prompt + string(buf))
+		os.Stdout.WriteString("\r\x1b[K" + prompt + displayLine(buf))
 		if back := len(buf) - pos; back > 0 {
 			os.Stdout.WriteString("\x1b[" + itoa(back) + "D")
 		}
@@ -140,51 +147,64 @@ func (e *Editor) ReadLine(prompt string) (string, error) {
 				redraw()
 			}
 		case b == 27:
-			seq := make([]byte, 2)
-			os.Stdin.Read(seq)
-			if seq[0] == '[' {
-				switch seq[1] {
-				case 'D':
-					if pos > 0 {
-						pos--
-						redraw()
-					}
-				case 'C':
-					if pos < len(buf) {
-						pos++
-						redraw()
-					}
-				case 'H':
-					pos = 0
+			params, final, err := readEscape(os.Stdin)
+			if err != nil {
+				os.Stdout.WriteString("\n")
+				return string(buf), err
+			}
+			switch {
+			case final == '~' && params == "200": // bracketed paste start
+				text, err := readBracketedPaste(os.Stdin)
+				buf, pos = insertPaste(buf, pos, text)
+				redraw()
+				if err != nil {
+					os.Stdout.WriteString("\n")
+					return string(buf), err
+				}
+			case final == '~' && params == "3": // Delete
+				if pos < len(buf) {
+					buf = append(buf[:pos], buf[pos+1:]...)
 					redraw()
-				case 'F':
+				}
+			case final == '~' && (params == "1" || params == "7"): // Home
+				pos = 0
+				redraw()
+			case final == '~' && (params == "4" || params == "8"): // End
+				pos = len(buf)
+				redraw()
+			case final == 'D':
+				if pos > 0 {
+					pos--
+					redraw()
+				}
+			case final == 'C':
+				if pos < len(buf) {
+					pos++
+					redraw()
+				}
+			case final == 'H':
+				pos = 0
+				redraw()
+			case final == 'F':
+				pos = len(buf)
+				redraw()
+			case final == 'A':
+				if histIdx > 0 {
+					histIdx--
+					buf = []rune(e.History[histIdx])
 					pos = len(buf)
 					redraw()
-				case 'A':
-					if histIdx > 0 {
-						histIdx--
+				}
+			case final == 'B':
+				if histIdx < len(e.History) {
+					histIdx++
+					if histIdx == len(e.History) {
+						buf = nil
+					} else {
 						buf = []rune(e.History[histIdx])
-						pos = len(buf)
-						redraw()
 					}
-				case 'B':
-					if histIdx < len(e.History) {
-						histIdx++
-						if histIdx == len(e.History) {
-							buf = nil
-						} else {
-							buf = []rune(e.History[histIdx])
-						}
-						pos = len(buf)
-						redraw()
-					}
-				case '3':
-					tail := make([]byte, 1)
-					os.Stdin.Read(tail) // '~'
-					if pos < len(buf) {
-						buf = append(buf[:pos], buf[pos+1:]...)
-						redraw()
-					}
+					pos = len(buf)
+					redraw()
 				}
 			}
 		case b >= 32:
@@ -215,6 +235,118 @@ func (e *Editor) ReadLine(prompt string) (string, error) {
 				pos++
 			}
 			redraw()
+		}
+	}
+}
+
+// displayLine renders the edit buffer on one terminal line:
+// newlines from a multi-line paste show as a return mark, while
+// the buffer itself keeps the real newline for the message.
+func displayLine(buf []rune) string {
+	return strings.ReplaceAll(string(buf), "\n", "↵")
+}
+
+// insertPaste inserts pasted text at pos and returns the new
+// buffer and cursor position (after the pasted text).
+func insertPaste(buf []rune, pos int, text string) ([]rune, int) {
+	r := []rune(text)
+	out := make([]rune, 0, len(buf)+len(r))
+	out = append(out, buf[:pos]...)
+	out = append(out, r...)
+	out = append(out, buf[pos:]...)
+	return out, pos + len(r)
+}
+
+// readEscape reads one escape sequence after the ESC byte:
+// CSI (ESC [ params final), SS3 (ESC O final), or a lone
+// Alt+key byte. It returns the parameter bytes and final byte.
+func readEscape(r io.Reader) (string, byte, error) {
+	one := make([]byte, 1)
+	if _, err := io.ReadFull(r, one); err != nil {
+		return "", 0, err
+	}
+	switch one[0] {
+	case '[':
+		var params []byte
+		for {
+			if _, err := io.ReadFull(r, one); err != nil {
+				return "", 0, err
+			}
+			if one[0] >= 0x40 && one[0] <= 0x7e {
+				return string(params), one[0], nil
+			}
+			params = append(params, one[0])
+			if len(params) > 16 {
+				return string(params), 0, nil // malformed; ignore
+			}
+		}
+	case 'O':
+		if _, err := io.ReadFull(r, one); err != nil {
+			return "", 0, err
+		}
+		return "", one[0], nil
+	default:
+		return "", one[0], nil
+	}
+}
+
+// maxPasteBytes caps one bracketed paste; anything beyond is
+// consumed and discarded so the terminator is still found.
+const maxPasteBytes = 1 << 20
+
+// readBracketedPaste reads until the ESC[201~ terminator and
+// returns the pasted text with CRLF/CR normalized to \n.
+// Escape sequences and other control bytes inside the paste are
+// dropped, so pasted content cannot inject terminal controls;
+// tab and newline are kept.
+func readBracketedPaste(r io.Reader) (string, error) {
+	var out []byte
+	one := make([]byte, 1)
+	pending := -1 // one replayed byte, or -1
+	next := func() (byte, error) {
+		if pending >= 0 {
+			b := byte(pending)
+			pending = -1
+			return b, nil
+		}
+		if _, err := io.ReadFull(r, one); err != nil {
+			return 0, err
+		}
+		return one[0], nil
+	}
+	for {
+		b, err := next()
+		if err != nil {
+			return string(out), err
+		}
+		switch {
+		case b == 27:
+			params, final, err := readEscape(r)
+			if err != nil {
+				return string(out), err
+			}
+			if final == '~' && params == "201" {
+				return string(out), nil
+			}
+			// Any other sequence inside a paste is dropped.
+		case b == '\r':
+			// CRLF and lone CR both become one newline.
+			if len(out) < maxPasteBytes {
+				out = append(out, '\n')
+			}
+			nb, err := next()
+			if err != nil {
+				return string(out), err
+			}
+			if nb != '\n' {
+				pending = int(nb)
+			}
+		case b == '\n' || b == '\t' || b >= 32 && b != 127:
+			if len(out) < maxPasteBytes {
+				out = append(out, b)
+			}
+		default:
+			// Other control bytes are dropped.
 		}
 	}
 }

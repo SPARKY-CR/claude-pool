@@ -78,8 +78,11 @@ func TestIsAuxiliary(t *testing.T) {
 			Turns:  []Turn{{Role: "user", Text: "user asked about parsers"}},
 		}, true},
 		{"title user", gwRequest{
-			Turns: []Turn{{Role: "user", Text: "Write a title for: hello world chat"}},
+			Turns: []Turn{{Role: "user", Text: "Write a title for this conversation: hello world"}},
 		}, true},
+		{"title essay is a user turn", gwRequest{
+			Turns: []Turn{{Role: "user", Text: "Write a title for my essay about rivers"}},
+		}, false},
 		{"summarize conversation", gwRequest{
 			System: "Summarize the conversation so far.",
 			Turns:  []Turn{{Role: "user", Text: "long transcript here"}},

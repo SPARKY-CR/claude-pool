@@ -143,3 +143,93 @@ func TestProjectModeNotInBackup(t *testing.T) {
 		t.Fatal("harmless config no longer restored")
 	}
 }
+
+// C-14: replace mode keeps the local account of a backup account
+// that was skipped/cancelled, deletes only accounts not in the
+// backup, and cleans the deleted accounts' config state.
+func TestReplaceRestoreKeepsSkippedAndCleansConfig(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	seedAccount(t, "main", "local@example.com", "fake-session-local-main")
+	seedAccount(t, "old", "old@example.com", "fake-session-old")
+	if err := config.SetMany(map[string]string{
+		"limited_until_old": "9999999999", "health_status_old": "ok",
+		"pool_seq_old": "7", "limited_until_main": "9999999999",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p := Payload{Version: 1, Accounts: []Account{
+		{Name: "main", Email: "x@example.com", Session: "fake-session-backup-main"},
+		{Name: "second", Email: "s@example.com", Session: "fake-session-second"},
+	}}
+	// "main" fails validation (the user-cancelled case reaches
+	// Apply the same way via keepNames, tested below).
+	saved, skipped, err := Apply(p, "replace", func(a Account) error {
+		if a.Name == "main" {
+			return os.ErrInvalid
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(saved) != 1 || len(skipped) != 1 {
+		t.Fatalf("saved=%v skipped=%v", saved, skipped)
+	}
+	if got := readAccount(t, "main"); got != "fake-session-local-main" {
+		t.Fatalf("skipped account's local copy deleted/overwritten: %q", got)
+	}
+	if config.Get("limited_until_main") == "" {
+		t.Fatal("kept account's config state was cleaned")
+	}
+	if _, err := os.Stat(transport.AccountFile("old")); !os.IsNotExist(err) {
+		t.Fatal("account not in backup survived replace")
+	}
+	for _, k := range []string{"account_email_old", "limited_until_old", "health_status_old", "pool_seq_old"} {
+		if config.Get(k) != "" {
+			t.Fatalf("stale config %s=%q after replace", k, config.Get(k))
+		}
+	}
+}
+
+// C-14 (cancelled at the prompt): ApplyKeeping with keepNames
+// preserves the cancelled account's local copy.
+func TestReplaceRestoreKeepsCancelledNames(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	seedAccount(t, "main", "local@example.com", "fake-session-local-main")
+	seedAccount(t, "old", "old@example.com", "fake-session-old")
+	p := Payload{Version: 1, Accounts: []Account{
+		{Name: "second", Email: "s@example.com", Session: "fake-session-second"},
+	}}
+	if _, _, err := ApplyKeeping(p, "replace", nil, []string{"main"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readAccount(t, "main"); got != "fake-session-local-main" {
+		t.Fatalf("cancelled account's local copy lost: %q", got)
+	}
+	if _, err := os.Stat(transport.AccountFile("old")); !os.IsNotExist(err) {
+		t.Fatal("unkept account survived replace")
+	}
+}
+
+// C-14: a write failure midway must not delete anything —
+// deletions happen only after every account is written.
+func TestReplaceRestoreWriteFailureDeletesNothing(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	seedAccount(t, "old", "old@example.com", "fake-session-old")
+	// Block the second account's file with a directory so its
+	// atomic rename fails after the first account was written.
+	if err := os.Mkdir(transport.AccountFile("blocked"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p := Payload{Version: 1, Accounts: []Account{
+		{Name: "second", Email: "s@example.com", Session: "fake-session-second"},
+		{Name: "blocked", Email: "b@example.com", Session: "fake-session-blocked"},
+	}}
+	if _, _, err := Apply(p, "replace", nil); err == nil {
+		t.Fatal("blocked write unexpectedly succeeded")
+	}
+	if got := readAccount(t, "old"); got != "fake-session-old" {
+		t.Fatalf("local account deleted despite failed restore: %q", got)
+	}
+}

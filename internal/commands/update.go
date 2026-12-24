@@ -81,11 +81,23 @@ func Update(current string, args []string) error {
 		return fmt.Errorf("installer failed (%v); your accounts are untouched, retry %s update", err, SelfCmd())
 	}
 	fmt.Println("[3/3] Verifying new binary...")
-	out, err := exec.Command(filepath.Join(dir, "claude"), "--version").Output()
+	// Verify the binary the user actually runs (it may not be
+	// named "claude"), and compare its version with the release
+	// we just installed instead of printing whatever it says and
+	// declaring success (C-34).
+	binName := "claude"
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		binName = filepath.Base(exe)
+	}
+	out, err := exec.Command(filepath.Join(dir, binName), "--version").Output()
 	if err != nil {
 		return fmt.Errorf("updated files installed but version check failed; run %s --version", SelfCmd())
 	}
-	fmt.Println("      " + strings.TrimSpace(string(out)))
+	got := strings.TrimSpace(string(out))
+	fmt.Println("      " + disp(got))
+	if !versionMatches(got, latest) {
+		return fmt.Errorf("update did not take effect: installed binary reports %q, expected %s; your accounts are untouched, retry %s update", got, latest, SelfCmd())
+	}
 	fmt.Println("\nUpdate done. Accounts and settings were kept.")
 	fmt.Printf("Next: %s accounts   (check account health)\n", SelfCmd())
 	return nil
@@ -117,6 +129,16 @@ func downloadText(url string) (string, error) {
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	return string(b), err
+}
+
+// versionMatches reports whether --version output ("claude-pool
+// v1.2.3") carries exactly the expected release version.
+func versionMatches(versionOutput, latest string) bool {
+	fields := strings.Fields(versionOutput)
+	if len(fields) == 0 {
+		return false
+	}
+	return parseVersion(fields[len(fields)-1]) == parseVersion(latest)
 }
 
 // newerVersion compares vX.Y.Z tags; a dev build always updates.

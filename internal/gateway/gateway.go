@@ -77,7 +77,11 @@ type gwRequest struct {
 	// defaulting, for honest logging ("" = client sent none).
 	RequestedModel string
 	Effort         string
-	SessionID      string // optional X-Session-Id header from the agent
+	// MaxTokens is the client's output cap (0 = unset). The web
+	// route cannot enforce it; the official fallback sends it
+	// instead of a hard-coded value.
+	MaxTokens int
+	SessionID string // optional X-Session-Id header from the agent
 }
 
 // outcome is a completed request plus reporting details.
@@ -148,10 +152,27 @@ type Server struct {
 	memory         map[string]*memoryEntry // rotated-out history index (memory.go)
 	auxConvs       map[string]string       // account -> reused auxiliary conversation
 	orphanConvs    map[string]string       // account -> created-but-unused conversation
+	// Cross-process merge bookkeeping (B17): keys/accounts this
+	// process changed since load/last save win over the on-disk
+	// copy at save time; everything else takes the disk copy, so
+	// a second gateway process's updates are not overwritten by
+	// this process's stale in-memory state. deletedAux/Orphans
+	// are tombstones (account -> deleted conv ids) so a deletion
+	// is not resurrected by another process's stale copy.
+	dirtySessions  map[string]bool
+	dirtyAux       map[string]bool
+	dirtyOrphans   map[string]bool
+	dirtyMemory    map[string]bool
+	deletedAux     map[string]map[string]bool
+	deletedOrphans map[string]map[string]bool
 	// ProjectMode overrides Claude Projects mode (nil = env/config,
 	// default on). projectCache maps account|headerHash -> project.
 	ProjectMode  *bool
 	projectCache map[string]projectCacheEntry
+	// projectFlight single-flights ensureProject per
+	// account|headerHash so concurrent first requests do not all
+	// run EnsureProject (duplicate project creation). Guarded by mu.
+	projectFlight map[string]*projectFlightCall
 	// HealthProbe overrides read-only account validation (tests);
 	// nil uses health.RealProbe through Proxy. healthCache is the
 	// last check picture served by deep /health without network.
@@ -956,12 +977,17 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 			// adds another large prompt to a burst window that
 			// is already limited (measured 2026-12-22).
 			if inlineCreated {
+				// Mint a fresh chat, but keep this mode's prompt:
+				// for full/auxiliary it already is the full (or
+				// headless) prompt, and for rotation/recap the
+				// compact seed is the point -- replacing it with
+				// the full history would send the largest prompt
+				// into a burst window that is already limited,
+				// while the session is still recorded as rotated.
+				// The retry re-enters the same project (sendProject
+				// is recomputed from convID == ""), so a headless
+				// seed still inherits its header.
 				convID = ""
-				if headless || projectUUID != "" {
-					prompt = buildPromptWithHead(choiceLine(req.ToolChoice), req.Turns, maxPromptChars)
-				} else {
-					prompt = fullPrompt
-				}
 				convKind = "create"
 				convReason = "short_429_fresh_retry"
 			}
@@ -1052,6 +1078,8 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 		if aux {
 			if res.ConvID != "" {
 				s.auxConvs[account] = res.ConvID
+				s.markDirtyLocked(&s.dirtyAux, account)
+				s.clearTombstoneLocked(s.deletedAux, account, res.ConvID)
 			}
 			s.saveSessionsLocked()
 		} else {
@@ -1102,6 +1130,16 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 // the same conversation, to re-emit in the strict format; if that also
 // fails, protocol markers are stripped and no calls are returned.
 func (s *Server) validateAndRepair(ctx context.Context, req gwRequest, account, webModel string, res Result) Result {
+	if len(req.Tools) == 0 {
+		// No tools were offered, so there is no protocol to
+		// validate: a reply that merely mentions a tool-call tag
+		// (explaining XML, this gateway, ...) is plain text.
+		// Repairing it would spend an extra upstream turn after
+		// the text may already have streamed, and store a
+		// different assistant turn than the client received.
+		res.Calls = nil
+		return res
+	}
 	clean, calls, problem := validateToolOutputChoice(res.Text, req.Tools, req.ToolChoice)
 	if problem == "" {
 		res.Text, res.Calls = clean, calls

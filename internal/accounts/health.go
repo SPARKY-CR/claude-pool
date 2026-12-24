@@ -92,21 +92,21 @@ func MarkHealth(name, status, reason, defaultModel string, at time.Time) string 
 	} else {
 		changes["health_last_failure_"+name] = strconv.FormatInt(at.Unix(), 10)
 	}
-	config.SetMany(changes)
+	config.LogSaveError("health state for "+name, config.SetMany(changes))
 	return prev.Status
 }
 
 // ClearHealth forgets the recorded state (account removed or
 // re-set-up with a fresh cookie).
 func ClearHealth(name string) {
-	config.SetMany(map[string]string{
+	config.LogSaveError("clearing health state for "+name, config.SetMany(map[string]string{
 		"health_status_" + name:        "",
 		"health_reason_" + name:        "",
 		"health_default_model_" + name: "",
 		"health_checked_at_" + name:    "",
 		"health_last_success_" + name:  "",
 		"health_last_failure_" + name:  "",
-	})
+	}))
 }
 
 // IsInvalid reports whether the last check proved the cookie dead.

@@ -284,9 +284,9 @@ func (a *App) resolveOrg() (string, error) {
 	return org, nil
 }
 func (a *App) persistLast() {
-	config.Set("last_"+a.accountKey(), a.conv)
+	config.LogSaveError("setting", config.Set("last_"+a.accountKey(), a.conv))
 	if a.conv != "" && a.convTitle != "" {
-		config.Set("title_"+a.conv, a.convTitle)
+		config.LogSaveError("setting", config.Set("title_"+a.conv, strings.Join(strings.Fields(a.convTitle), " ")))
 	}
 }
 func (a *App) resumeLast() {
@@ -417,8 +417,27 @@ func resolveSetupName(explicit, email, orgID, session, proxy string) (string, bo
 		}
 	}
 	if explicit != "" {
-		_, err := os.Stat(transport.AccountFile(explicit))
-		return explicit, err == nil
+		if _, err := os.Stat(transport.AccountFile(explicit)); err != nil {
+			return explicit, false
+		}
+		// The name exists. Updating it is right only for the same
+		// (or an unknown) account; a different known email must
+		// not be silently overwritten just because --account was
+		// explicit (C-30). Save beside it under a suffixed name,
+		// like the email-collision path below; setup tells the
+		// user the name actually used.
+		if known := accounts.EmailOf(explicit); known == "" || email == "" || known == email {
+			return explicit, true
+		}
+		name := explicit + "_" + transport.EmailHashSuffix(email+orgID)
+		if _, err := os.Stat(transport.AccountFile(name)); err == nil {
+			if accounts.EmailOf(name) == email {
+				return name, true
+			}
+			name = name + "_" + transport.EmailHashSuffix(orgID+email)
+		}
+		_, err := os.Stat(transport.AccountFile(name))
+		return name, err == nil && accounts.EmailOf(name) == email
 	}
 	name := transport.AccountNameForEmail(email)
 	if name == "" {
@@ -506,10 +525,10 @@ func setupWithIO(account, proxy string, u *setupIO) error {
 		return fmt.Errorf("bad proxy address. Use socks5h://127.0.0.1:1080 or http://host:port")
 	}
 	if explicitProxy {
-		transport.SaveProxy(proxy)
+		config.LogSaveError("proxy setting", transport.SaveProxy(proxy))
 		u.println(render.OK("Proxy set: "+transport.MaskProxy(proxy), p, u.color))
 	} else if proxy == "off" {
-		transport.SaveProxy("off")
+		config.LogSaveError("proxy setting", transport.SaveProxy("off"))
 		os.Setenv("CLAUDE_PROXY", "off")
 		u.println(render.OK("No proxy.", p, u.color))
 	}
@@ -532,7 +551,7 @@ func setupWithIO(account, proxy string, u *setupIO) error {
 		if warpMode != transport.WarpOff {
 			// WARP chosen with no explicit proxy: a stale saved
 			// proxy must not defeat it during validation.
-			transport.SaveProxy("off")
+			config.LogSaveError("proxy setting", transport.SaveProxy("off"))
 			os.Setenv("CLAUDE_PROXY", "off")
 			proxy = "off"
 			if !transport.WarpProxyReachable(warpEndpoint) {
@@ -617,6 +636,9 @@ func setupWithIO(account, proxy string, u *setupIO) error {
 			continue
 		}
 		name, updated := resolveSetupName(account, email, orgID, it.session, proxy)
+		if account != "" && name != account {
+			u.println(render.Hint("Account name "+disp(account)+" already belongs to a different account, so this one is saved as "+disp(name)+" (the existing account is untouched).", p, u.color, u.width)...)
+		}
 		if !transport.ValidAccount(name) {
 			u.println(render.Bad(fmt.Sprintf("Cookie %d not saved: bad account name.", i+1), p, u.color, u.width)...)
 			continue
@@ -912,7 +934,7 @@ func (a *App) Send(userText string) {
 		if accounts.Enabled() && len(transport.ListAccounts()) > 1 {
 			pick := a.pool.Pick(tried)
 			if pick == "" {
-				a.printAllLimited()
+				a.printAllLimited(tried)
 				return
 			}
 			if pick != current || firstTry {
@@ -967,7 +989,7 @@ func (a *App) Send(userText string) {
 			}
 			next := a.pool.Pick(tried)
 			if next == "" {
-				a.printAllLimited()
+				a.printAllLimited(tried)
 				return
 			}
 			if err := a.switchTo(next); err != nil {
@@ -1033,16 +1055,46 @@ func (a *App) poolNote(s string) {
 	}
 	fmt.Println(a.dim(s))
 }
-func (a *App) printAllLimited() {
+
+// printAllLimited explains why Pick found nothing. Pick also
+// returns "" when the remaining accounts are invalid or were
+// already tried this turn, so "all rate-limited" was often a lie
+// that sent the user waiting for a reset that did not exist
+// (C-28). tried may be nil.
+func (a *App) printAllLimited(tried map[string]bool) {
+	now := time.Now().Unix()
+	var limited, invalid, alreadyTried int
+	for _, name := range a.pool.Order() {
+		switch {
+		case tried[name]:
+			alreadyTried++
+		case accounts.IsInvalid(name):
+			invalid++
+		case accounts.LimitedUntil(name) > now:
+			limited++
+		}
+	}
 	name, earliest := a.pool.EarliestReset()
-	if earliest > 0 {
+	switch {
+	case limited > 0 && invalid == 0 && alreadyTried == 0:
 		fmt.Printf("All accounts are rate-limited. Earliest reset: %s (%s).\n",
 			disp(name), time.Unix(earliest, 0).Format("15:04"))
-		if earliest-time.Now().Unix() <= 120 {
+		if earliest-now <= 120 {
 			fmt.Println("Reset is within 2 minutes; wait and retry.")
 		}
-	} else {
-		fmt.Println("All accounts are rate-limited.")
+	case limited == 0 && invalid > 0 && alreadyTried == 0:
+		fmt.Println("No usable account: every saved account's cookie was rejected. Run setup to add a fresh cookie.")
+	case limited == 0 && invalid == 0:
+		fmt.Println("Every account was already tried for this message and none could answer. Wait a bit and retry.")
+	default:
+		fmt.Printf("No account can answer right now (%d rate-limited, %d invalid cookie, %d already tried this message).\n",
+			limited, invalid, alreadyTried)
+		if earliest > 0 {
+			fmt.Printf("Earliest reset: %s (%s).\n", disp(name), time.Unix(earliest, 0).Format("15:04"))
+		}
+		if invalid > 0 {
+			fmt.Println("Invalid cookies need a fresh setup.")
+		}
 	}
 }
 
@@ -1091,17 +1143,19 @@ func (a *App) agentLoop(reply string) {
 					results = append(results, "File "+act.Path+":\n```\n"+content+"\n```")
 				}
 			case "edit", "write":
-				diff, err := agent.PreviewEdit(a.Root, act)
+				plan, err := agent.PlanEdit(a.Root, act)
 				if err != nil {
 					results = append(results, "edit "+act.Path+": "+err.Error())
 					continue
 				}
-				fmt.Println(diff) // Diff output is display-sanitized
+				fmt.Println(plan.Diff) // Diff output is display-sanitized
 				if !a.approve("Apply this change to " + disp(act.Path) + "?") {
 					results = append(results, "edit "+act.Path+": refused by user")
 					continue
 				}
-				if _, err := agent.ApplyEdit(a.Root, act); err != nil {
+				// Apply exactly the previewed result; refuses if the
+				// file changed while the user was deciding (C-32).
+				if err := plan.Apply(); err != nil {
 					results = append(results, "edit "+act.Path+": "+err.Error())
 				} else {
 					results = append(results, "edit "+act.Path+": applied")
@@ -1251,7 +1305,7 @@ func (a *App) command(line string) bool {
 			fmt.Println("Set: /think on | summary | off")
 		} else if arg == "on" || arg == "summary" || arg == "off" {
 			a.Think = arg
-			config.Set("think", arg)
+			config.LogSaveError("setting", config.Set("think", arg))
 			fmt.Println("Think:", arg)
 		} else {
 			fmt.Println("Unknown value. Use on, summary or off.")
@@ -1262,11 +1316,11 @@ func (a *App) command(line string) bool {
 			fmt.Println("Set: /effort low | medium | high | xhigh | max | off")
 		} else if arg == "off" {
 			a.Effort = ""
-			config.Set("effort", "")
+			config.LogSaveError("setting", config.Set("effort", ""))
 			fmt.Println("Effort: off")
 		} else if contains([]string{"low", "medium", "high", "xhigh", "max"}, arg) {
 			a.Effort = arg
-			config.Set("effort", arg)
+			config.LogSaveError("setting", config.Set("effort", arg))
 			fmt.Println("Effort:", arg)
 		} else {
 			fmt.Println("Unknown value. Use low, medium, high, xhigh, max or off.")
@@ -1362,14 +1416,34 @@ func (a *App) cmdCopy() {
 	}
 	fmt.Println("Clipboard tool not found. Install termux-api for termux-clipboard-set.")
 }
+
+// expandHome expands a leading ~ or ~/ to the home directory;
+// "~/x.md" used to be taken literally, creating a "~" folder
+// under the cwd (C-29).
+func expandHome(path string) string {
+	if path == "~" {
+		return config.Home()
+	}
+	if strings.HasPrefix(path, "~/") || strings.HasPrefix(path, `~\`) {
+		return filepath.Join(config.Home(), path[2:])
+	}
+	return path
+}
+
 func (a *App) cmdExport(arg string) {
 	if len(a.trans.Pairs) == 0 {
 		fmt.Println("Nothing to export yet.")
 		return
 	}
-	path := arg
+	path := expandHome(arg)
 	if path == "" {
 		path = filepath.Join(config.Home(), "claude-export-"+time.Now().Format("20060102-150405")+".md")
+	}
+	// Never silently overwrite (and chmod 0600) an existing file
+	// the user pointed at (C-29).
+	if _, err := os.Stat(path); err == nil {
+		fmt.Println("Error:", disp(path), "already exists; choose another path (nothing overwritten).")
+		return
 	}
 	var sb strings.Builder
 	for _, p := range a.trans.Pairs {
@@ -1390,7 +1464,7 @@ func (a *App) cmdAttach(arg string) {
 		fmt.Println("Error: sensitive file refused.")
 		return
 	}
-	b, err := os.ReadFile(arg)
+	b, err := os.ReadFile(expandHome(arg))
 	if err != nil {
 		fmt.Println("Error:", disp(err.Error()))
 		return
@@ -1429,7 +1503,7 @@ func (a *App) cmdStyle(arg string) {
 		return
 	}
 	a.Style = arg
-	config.Set("style", arg)
+	config.LogSaveError("setting", config.Set("style", arg))
 	fmt.Println("Style:", arg)
 }
 func (a *App) cmdTheme(arg string) {
@@ -1443,7 +1517,7 @@ func (a *App) cmdTheme(arg string) {
 		return
 	}
 	a.Theme = arg
-	config.Set("theme", arg)
+	config.LogSaveError("setting", config.Set("theme", arg))
 	fmt.Println("Theme:", arg)
 }
 func (a *App) cmdModel(arg string) {
@@ -1484,12 +1558,12 @@ func (a *App) cmdModel(arg string) {
 	}
 	if arg == "off" {
 		a.Model = ""
-		config.Set("model", "")
+		config.LogSaveError("setting", config.Set("model", ""))
 		fmt.Println("Model: default")
 		return
 	}
 	a.Model = arg
-	config.Set("model", arg)
+	config.LogSaveError("setting", config.Set("model", arg))
 	fmt.Println("Model:", arg)
 }
 func (a *App) cmdUsage() {
@@ -1622,11 +1696,19 @@ func (a *App) cmdProxy(arg string) {
 	}
 	if arg == "off" {
 		a.Proxy = ""
-		transport.SaveProxy("off")
+		config.LogSaveError("proxy setting", transport.SaveProxy("off"))
 		if a.client != nil {
-			a.client.SetProxy("")
+			if err := a.client.SetProxy(""); err != nil {
+				fmt.Println("Error:", disp(err.Error()))
+				return
+			}
 		}
 		fmt.Println("Proxy: off")
+		if a.client != nil && a.client.WarpMode == transport.WarpOn {
+			// Clearing the proxy restores WARP egress (C-31);
+			// say so instead of implying a direct connection.
+			fmt.Println("WARP is on, so traffic still goes through WARP.")
+		}
 		return
 	}
 	if !transport.ValidProxy(arg) {
@@ -1634,9 +1716,12 @@ func (a *App) cmdProxy(arg string) {
 		return
 	}
 	a.Proxy = arg
-	transport.SaveProxy(arg)
+	config.LogSaveError("proxy setting", transport.SaveProxy(arg))
 	if a.client != nil {
-		a.client.SetProxy(arg)
+		if err := a.client.SetProxy(arg); err != nil {
+			fmt.Println("Error:", disp(err.Error()))
+			return
+		}
 	}
 	fmt.Println("Proxy:", transport.MaskProxy(arg))
 }
@@ -1652,11 +1737,11 @@ func (a *App) cmdPool(arg string) {
 	}
 	switch sub {
 	case "on", "off":
-		config.Set("pool", sub)
+		config.LogSaveError("setting", config.Set("pool", sub))
 		fmt.Println("Pool:", sub)
 	case "quiet":
 		if len(rest) == 1 && (rest[0] == "on" || rest[0] == "off") {
-			config.Set("pool_quiet", rest[0])
+			config.LogSaveError("setting", config.Set("pool_quiet", rest[0]))
 			fmt.Println("Pool quiet:", rest[0])
 		} else {
 			fmt.Println("Pool quiet:", orDefault(config.Get("pool_quiet"), "off"))
@@ -1678,7 +1763,7 @@ func (a *App) cmdPool(arg string) {
 			seen[n] = true
 		}
 		a.pool.OrderCfg = strings.Join(rest, " ")
-		config.Set("pool_order", a.pool.OrderCfg)
+		config.LogSaveError("setting", config.Set("pool_order", a.pool.OrderCfg))
 		fmt.Println("Pool order:", strings.Join(a.pool.Order(), " "))
 	case "list", "":
 		fmt.Println("Pool:", onOff(accounts.Enabled()))
@@ -1713,9 +1798,9 @@ func (a *App) cmdAutoswitch(arg string) {
 		fmt.Println("Unknown value. Use on or off.")
 		return
 	}
-	config.Set("autoswitch", arg)
+	config.LogSaveError("setting", config.Set("autoswitch", arg))
 	if arg == "off" {
-		config.Set("pool", "off")
+		config.LogSaveError("setting", config.Set("pool", "off"))
 	}
 	fmt.Println("Autoswitch:", arg)
 }
@@ -1725,39 +1810,44 @@ func (a *App) cmdList(arg, search string) {
 		fmt.Println("Error:", disp(err.Error()))
 		return
 	}
-	convs, err := a.client.ListConversations(context.Background(), org)
+	convs, truncated, err := a.client.ListConversations(context.Background(), org)
 	if err != nil {
 		fmt.Println("Error:", disp(err.Error()))
 		return
 	}
 	a.listed = nil
 	showAll := arg == "all"
+	// One config read for all titles/hidden flags, not two file
+	// reads per conversation (C-36).
+	cfg := config.Snapshot()
+	titles := map[string]string{}
 	for _, c := range convs {
-		title := config.Get("title_" + c.UUID)
+		title := cfg["title_"+c.UUID]
 		if title == "" {
 			title = c.Name
 		}
-		if !showAll && config.Get("hidden_"+c.UUID) == "1" {
+		if !showAll && cfg["hidden_"+c.UUID] == "1" {
 			continue
 		}
 		if search != "" && !strings.Contains(strings.ToLower(title), strings.ToLower(search)) {
 			continue
 		}
 		a.listed = append(a.listed, c)
+		titles[c.UUID] = title
 	}
 	if len(a.listed) == 0 {
 		fmt.Println("No conversations found.")
 		return
 	}
 	for i, c := range a.listed {
-		title := config.Get("title_" + c.UUID)
-		if title == "" {
-			title = c.Name
-		}
+		title := titles[c.UUID]
 		if title == "" {
 			title = "(untitled)"
 		}
 		fmt.Printf("%3d. %s\n", i+1, disp(title))
+	}
+	if truncated {
+		fmt.Printf("Showing the first %d conversations; older ones exist but are not listed.\n", len(convs))
 	}
 	fmt.Println("Open with /open <n>.")
 }
@@ -1805,7 +1895,7 @@ func (a *App) cmdRename(arg string) {
 	if len(fields) >= 2 {
 		if c, ok := a.listedAt(fields[0]); ok {
 			title := strings.TrimSpace(strings.TrimPrefix(arg, fields[0]))
-			config.Set("title_"+c.UUID, title)
+			config.LogSaveError("setting", config.Set("title_"+c.UUID, strings.Join(strings.Fields(title), " ")))
 			fmt.Println("Renamed (local only):", disp(title))
 			return
 		}
@@ -1815,7 +1905,7 @@ func (a *App) cmdRename(arg string) {
 		return
 	}
 	a.convTitle = arg
-	config.Set("title_"+a.conv, arg)
+	config.LogSaveError("setting", config.Set("title_"+a.conv, strings.Join(strings.Fields(arg), " ")))
 	fmt.Println("Renamed (local only):", disp(arg))
 }
 func (a *App) cmdHide(arg string, hide bool) {
@@ -1832,10 +1922,10 @@ func (a *App) cmdHide(arg string, hide bool) {
 		return
 	}
 	if hide {
-		config.Set("hidden_"+target, "1")
+		config.LogSaveError("setting", config.Set("hidden_"+target, "1"))
 		fmt.Println("Hidden (local only). Nothing was deleted online.")
 	} else {
-		config.Set("hidden_"+target, "")
+		config.LogSaveError("setting", config.Set("hidden_"+target, ""))
 		fmt.Println("Shown again.")
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -207,8 +208,10 @@ func socksDial(proxyURL *url.URL, remoteDNS bool) func(ctx context.Context, netw
 		// cannot express. Both are undone before returning a
 		// usable conn.
 		deadline := time.Now().Add(socksHandshakeTimeout)
+		ctxBound := false
 		if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
 			deadline = dl
+			ctxBound = true
 		}
 		_ = conn.SetDeadline(deadline)
 		done := make(chan struct{})
@@ -224,6 +227,15 @@ func socksDial(proxyURL *url.URL, remoteDNS bool) func(ctx context.Context, netw
 			conn.Close()
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
+			}
+			// The conn deadline IS the ctx deadline, so the i/o
+			// timeout can fire a hair before ctx.Err() is set;
+			// report it as the deadline it is, not a raw timeout.
+			if ctxBound {
+				var ne net.Error
+				if errors.As(e, &ne) && ne.Timeout() {
+					return nil, context.DeadlineExceeded
+				}
 			}
 			return nil, e
 		}
@@ -355,6 +367,9 @@ func httpClient(proxy string) (*http.Client, error) {
 
 // ---- cookies ----
 var accountRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
+
+// chromeVersionRe is compiled once, not per request (C-36).
+var chromeVersionRe = regexp.MustCompile(`Chrome/(\d+)`)
 
 func ValidAccount(name string) bool { return accountRe.MatchString(name) }
 func AccountFile(name string) string {
@@ -560,16 +575,55 @@ func NewFull(cookie, proxy, impersonate string) (*Client, error) {
 	}
 	return c, nil
 }
+
+// SetProxy switches the egress proxy at runtime (/proxy). Clearing
+// it must restore the egress New would have chosen: with WARP on,
+// "/proxy off" used to drop the client to a plain direct connection
+// and silently leave WARP for the rest of the session (C-31).
 func (c *Client) SetProxy(p string) error {
+	if p == "" && c.WarpMode == WarpOn {
+		old := c.HTTP
+		if c.WarpImpersonate != "" {
+			// Warp-routed sidecar carries the egress.
+			hc, err := httpClient("")
+			if err != nil {
+				return err
+			}
+			c.Impersonate = c.WarpImpersonate
+			c.Proxy, c.HTTP = "", hc
+		} else {
+			if c.warpHTTP == nil {
+				whc, err := httpClient(c.WarpProxy)
+				if err != nil {
+					return err
+				}
+				c.warpHTTP = whc
+			}
+			c.Impersonate = ""
+			c.Proxy, c.HTTP = c.WarpProxy, c.warpHTTP
+		}
+		if old != nil && old != c.HTTP && old != c.warpHTTP {
+			old.CloseIdleConnections()
+		}
+		return nil
+	}
 	hc, err := httpClient(p)
 	if err != nil {
 		return err
 	}
+	if p != "" && c.WarpImpersonate != "" && c.Impersonate == c.WarpImpersonate {
+		// The sidecar was only there to carry WARP egress; an
+		// explicit proxy must actually apply, and sidecar egress
+		// ignores the proxy setting. Clearing the proxy later
+		// restores the warp sidecar (above).
+		c.Impersonate = ""
+	}
 	old := c.HTTP
 	c.Proxy, c.HTTP = p, hc
-	if old != nil && old != hc {
+	if old != nil && old != hc && old != c.warpHTTP {
 		// Reap the replaced transport's pooled connections and
 		// their goroutines instead of leaking them per switch.
+		// warpHTTP is kept: WARP auto/on may need it again.
 		old.CloseIdleConnections()
 	}
 	return nil
@@ -581,7 +635,7 @@ func (c *Client) headers(req *http.Request, accept string, jsonBody bool) {
 		ua = DefaultUA
 	}
 	major := "154"
-	if m := regexp.MustCompile(`Chrome/(\d+)`).FindStringSubmatch(ua); m != nil {
+	if m := chromeVersionRe.FindStringSubmatch(ua); m != nil {
 		major = m[1]
 	}
 	req.Header.Set("Accept", accept)
@@ -853,8 +907,12 @@ type ConvSummary struct {
 	Model     string `json:"model"`
 }
 
-func (c *Client) ListConversations(ctx context.Context, org string) ([]ConvSummary, error) {
-	var out []ConvSummary
+// ListConversations pages through the conversation list, capped
+// at 20 pages (1000 conversations) so a huge account cannot hang
+// /list. truncated reports that the cap was hit while the server
+// still had more, so the caller can say so instead of silently
+// showing a partial list as complete (C-36).
+func (c *Client) ListConversations(ctx context.Context, org string) (out []ConvSummary, truncated bool, err error) {
 	cursor := ""
 	for page := 0; page < 20; page++ {
 		path := "/api/organizations/" + url.PathEscape(org) + "/chat_conversations_v2?limit=50"
@@ -867,15 +925,15 @@ func (c *Client) ListConversations(ctx context.Context, org string) ([]ConvSumma
 			Cursor  string        `json:"cursor"`
 		}
 		if err := c.getJSON(ctx, path, &data); err != nil {
-			return out, err
+			return out, false, err
 		}
 		out = append(out, data.Data...)
 		if !data.HasMore || data.Cursor == "" {
-			break
+			return out, false, nil
 		}
 		cursor = data.Cursor
 	}
-	return out, nil
+	return out, true, nil
 }
 
 type Message struct {

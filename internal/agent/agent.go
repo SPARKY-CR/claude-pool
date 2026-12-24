@@ -202,7 +202,16 @@ func ReadFile(root, rel string) (string, error) {
 		return "", err
 	}
 	if len(b) > MaxFileBytes {
-		return string(b[:MaxFileBytes]) + "\n[... truncated ...]", nil
+		// Cut on a rune boundary and say plainly how much was
+		// withheld, so the model does not "write" the whole file
+		// back from a partial view and clobber the rest (C-33).
+		cut := MaxFileBytes
+		for cut > 0 && !utf8.RuneStart(b[cut]) {
+			cut--
+		}
+		return string(b[:cut]) + fmt.Sprintf(
+			"\n[... truncated: showing first %d of %d bytes; do NOT rewrite this file from this partial view, use edit with a unique old snippet ...]",
+			cut, len(b)), nil
 	}
 	return string(b), nil
 }
@@ -332,6 +341,12 @@ func editResult(root string, a Action) (full, oldText, newText string, err error
 	}
 	oldText = string(oldBytes)
 	if a.Action == "write" {
+		if len(oldBytes) > MaxFileBytes {
+			// The model only ever saw the first MaxFileBytes of
+			// this file; a full write from that partial view
+			// would silently drop the rest (C-33).
+			return "", "", "", fmt.Errorf("write refused: %s is %d bytes, larger than the %d-byte read limit; use edit with a unique old snippet instead", a.Path, len(oldBytes), MaxFileBytes)
+		}
 		return full, oldText, a.Content, nil
 	}
 	if a.Old == "" {
@@ -340,38 +355,160 @@ func editResult(root string, a Action) (full, oldText, newText string, err error
 	if rerr != nil {
 		return "", "", "", fmt.Errorf("edit target not found in %s", a.Path)
 	}
-	if !strings.Contains(oldText, a.Old) {
+	switch n := strings.Count(oldText, a.Old); {
+	case n == 0:
 		return "", "", "", fmt.Errorf("edit target not found in %s", a.Path)
+	case n > 1:
+		// First-match-only would edit a possibly wrong spot
+		// silently (C-32); make the model disambiguate.
+		return "", "", "", fmt.Errorf("edit target matches %d places in %s; include more surrounding context in old so it matches exactly once", n, a.Path)
 	}
 	return full, oldText, strings.Replace(oldText, a.Old, a.New, 1), nil
 }
 
+// EditPlan is one previewed edit/write. The caller shows Diff,
+// gets approval, then Apply writes exactly the previewed result:
+// if the file changed between preview and approval, Apply refuses
+// instead of applying a diff the user never saw (C-32 TOCTOU).
+type EditPlan struct {
+	Path    string
+	Diff    string
+	full    string
+	oldText string
+	newText string
+	existed bool
+}
+
+func PlanEdit(root string, a Action) (*EditPlan, error) {
+	full, oldText, newText, err := editResult(root, a)
+	if err != nil {
+		return nil, err
+	}
+	_, statErr := os.Stat(full)
+	return &EditPlan{
+		Path: a.Path, Diff: Diff(a.Path, oldText, newText),
+		full: full, oldText: oldText, newText: newText,
+		existed: statErr == nil,
+	}, nil
+}
+
+// Apply writes the previewed newText atomically (tmp + rename in
+// the same directory, existing mode preserved), so a crash
+// mid-write cannot truncate the file (C-32).
+func (p *EditPlan) Apply() error {
+	cur, err := os.ReadFile(p.full)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if p.existed && err != nil {
+		return fmt.Errorf("%s disappeared since the preview; nothing written", p.Path)
+	}
+	if !p.existed && err == nil {
+		return fmt.Errorf("%s was created since the preview; nothing written, preview again", p.Path)
+	}
+	if string(cur) != p.oldText {
+		return fmt.Errorf("%s changed since the preview; nothing written, preview again", p.Path)
+	}
+	if err := os.MkdirAll(filepath.Dir(p.full), 0o755); err != nil {
+		return err
+	}
+	mode := os.FileMode(0o644)
+	if st, err := os.Stat(p.full); err == nil {
+		mode = st.Mode().Perm()
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(p.full), ".claude-edit-")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	fail := func(err error) error {
+		tmp.Close()
+		os.Remove(name)
+		return err
+	}
+	if _, err := tmp.WriteString(p.newText); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(name)
+		return err
+	}
+	if err := os.Rename(name, p.full); err != nil {
+		os.Remove(name)
+		return err
+	}
+	return nil
+}
+
 // ApplyEdit writes after caller approval. Returns diff shown.
+// Prefer PlanEdit+Apply so the approved diff is the applied one.
 func ApplyEdit(root string, a Action) (string, error) {
-	cleanFull, oldText, newText, err := editResult(root, a)
+	plan, err := PlanEdit(root, a)
 	if err != nil {
 		return "", err
 	}
-	diff := Diff(a.Path, oldText, newText)
-	if err := os.MkdirAll(filepath.Dir(cleanFull), 0o755); err != nil {
-		return diff, err
-	}
-	return diff, os.WriteFile(cleanFull, []byte(newText), 0o644)
+	return plan.Diff, plan.Apply()
 }
 
 func PreviewEdit(root string, a Action) (string, error) {
-	_, oldText, newText, err := editResult(root, a)
+	plan, err := PlanEdit(root, a)
 	if err != nil {
 		return "", err
 	}
-	return Diff(a.Path, oldText, newText), nil
+	return plan.Diff, nil
+}
+
+// scrubbedEnv is the environment for model-proposed commands:
+// credential-bearing variables are dropped so an approved command
+// cannot read the session cookie / API keys out of its own
+// environment (RETHINK layer 3). Ordinary variables pass through.
+func scrubbedEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		key, _, _ := strings.Cut(kv, "=")
+		up := strings.ToUpper(key)
+		if strings.HasPrefix(up, "CLAUDE_") || strings.HasPrefix(up, "ANTHROPIC_") ||
+			strings.HasSuffix(up, "_TOKEN") || strings.HasSuffix(up, "_KEY") ||
+			strings.HasSuffix(up, "_SECRET") || strings.HasSuffix(up, "_PASSWORD") ||
+			up == "SESSIONKEY" || up == "CF_CLEARANCE" {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+// sensitiveCommandRef reports whether a command plainly references
+// credential stores. Defence in depth only (a shell can spell a
+// path many ways); the approval prompt remains the real gate.
+func sensitiveCommandRef(command string) string {
+	lower := strings.ToLower(command)
+	for _, marker := range []string{
+		".claude_session", ".claude_api_key", ".claude_device",
+		".ssh/", ".aws/credentials", ".gnupg/", "id_rsa", "id_ed25519",
+	} {
+		if strings.Contains(lower, marker) {
+			return marker
+		}
+	}
+	return ""
 }
 
 func RunCommand(root, command string, timeout time.Duration) string {
+	if marker := sensitiveCommandRef(command); marker != "" {
+		return "[refused: command references a credential store (" + marker + ")]"
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sh", "-c", command)
 	cmd.Dir = root
+	cmd.Env = scrubbedEnv(os.Environ())
 	// Kill the whole process group on timeout, not just sh:
 	// grandchildren (npm run dev, tail -f, ...) otherwise keep
 	// the output pipe open and CombinedOutput hangs forever.

@@ -226,10 +226,23 @@ func Decrypt(data []byte, passphrase string) (Payload, error) {
 }
 
 // Apply writes accounts. mode: "merge" keep existing not in backup,
-// "replace" delete existing accounts not in backup first.
+// "replace" delete existing accounts not in backup — but only
+// after every restored account is written, so a failed write
+// never leaves local accounts deleted with nothing in their
+// place (C-14). Accounts in the backup that fail validation (or
+// that the user cancelled, passed via ApplyKeeping's keepNames)
+// keep their same-name local account: "cancel, save nothing for
+// these accounts" must not delete the local one.
 // validate, if non-nil, is called per account before writing it;
 // accounts failing validation are skipped and reported.
 func Apply(p Payload, mode string, validate func(Account) error) (saved, skipped []string, err error) {
+	return ApplyKeeping(p, mode, validate, nil)
+}
+
+// ApplyKeeping is Apply plus extra local account names that
+// replace mode must not delete (e.g. backup accounts the user
+// cancelled during the restore check, which are no longer in p).
+func ApplyKeeping(p Payload, mode string, validate func(Account) error, keepNames []string) (saved, skipped []string, err error) {
 	if mode != "merge" && mode != "replace" {
 		return nil, nil, fmt.Errorf("mode must be merge or replace")
 	}
@@ -245,17 +258,6 @@ func Apply(p Payload, mode string, validate func(Account) error) (saved, skipped
 	}
 	if len(valid) == 0 {
 		return saved, skipped, errors.New("no account passed validation; nothing restored")
-	}
-	if mode == "replace" {
-		keep := map[string]bool{}
-		for _, a := range valid {
-			keep[a.Name] = true
-		}
-		for _, n := range transport.ListAccounts() {
-			if !keep[n] {
-				os.Remove(transport.AccountFile(n))
-			}
-		}
 	}
 	for _, a := range valid {
 		a.Name = restoreName(a, mode, saved)
@@ -276,6 +278,51 @@ func Apply(p Payload, mode string, validate func(Account) error) (saved, skipped
 			}
 		}
 		saved = append(saved, a.Name)
+	}
+	if mode == "replace" {
+		// Delete only now that every restored account is on
+		// disk. Keep: everything just saved, every account
+		// named in the backup (including validation-skipped
+		// ones), and caller-kept names (user-cancelled).
+		keep := map[string]bool{}
+		for _, n := range saved {
+			keep[n] = true
+		}
+		for _, a := range p.Accounts {
+			keep[a.Name] = true
+		}
+		for _, n := range keepNames {
+			keep[n] = true
+		}
+		var removed []string
+		for _, n := range transport.ListAccounts() {
+			if keep[n] {
+				continue
+			}
+			if err := os.Remove(transport.AccountFile(n)); err != nil {
+				return saved, skipped, fmt.Errorf("removing replaced account %s: %w", n, err)
+			}
+			removed = append(removed, n)
+		}
+		if len(removed) > 0 {
+			// Drop the removed accounts' config state too,
+			// so a later account reusing the name does not
+			// inherit a stale email/health/limit mark.
+			changes := map[string]string{}
+			for _, n := range removed {
+				for _, prefix := range []string{
+					"account_email_", "pool_seq_", "last_",
+					"limited_until_", "limited_source_", "limited_marked_at_",
+					"health_status_", "health_reason_", "health_default_model_",
+					"health_checked_at_", "health_last_success_", "health_last_failure_",
+				} {
+					changes[prefix+n] = ""
+				}
+			}
+			if err := config.SetMany(changes); err != nil {
+				return saved, skipped, err
+			}
+		}
 	}
 	if p.Proxy != "" {
 		if err := transport.SaveProxy(p.Proxy); err != nil {

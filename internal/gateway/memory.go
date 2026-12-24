@@ -339,34 +339,61 @@ func (s *Server) loadMemoryLocked() {
 	}
 }
 
-// saveMemoryLocked persists the index chmod 600 with TTL/cap pruning.
+// saveMemoryLocked persists the index chmod 600 with TTL/cap
+// pruning, merging the on-disk index under the file lock first
+// (same cross-process rule as saveSessionsLocked: entries this
+// process indexed win, the rest take the disk copy, so a second
+// process's rotated-out history is not overwritten).
 // Caller holds s.mu.
 func (s *Server) saveMemoryLocked() {
-	cutoff := time.Now().Add(-memoryTTL).Unix()
-	var list []*memoryEntry
-	for key, e := range s.memory {
-		if e.UpdatedAt < cutoff {
-			delete(s.memory, key)
-			continue
+	s.loadMemoryLocked()
+	err := config.WithFileLock(memoryPath(), func() error {
+		if b, rerr := os.ReadFile(memoryPath()); rerr == nil {
+			var stored struct {
+				Entries []*memoryEntry `json:"entries"`
+			}
+			if json.Unmarshal(b, &stored) == nil {
+				cutoff := time.Now().Add(-memoryTTL).Unix()
+				for _, e := range stored.Entries {
+					if e == nil || e.Key == "" || e.UpdatedAt < cutoff {
+						continue
+					}
+					if s.dirtyMemory[e.Key] {
+						continue
+					}
+					if cur := s.memory[e.Key]; cur == nil || e.UpdatedAt >= cur.UpdatedAt {
+						s.memory[e.Key] = e
+					}
+				}
+			}
 		}
-		list = append(list, e)
-	}
-	sort.Slice(list, func(i, j int) bool { return list[i].UpdatedAt > list[j].UpdatedAt })
-	if len(list) > maxMemorySessions {
-		for _, e := range list[maxMemorySessions:] {
-			delete(s.memory, e.Key)
+		cutoff := time.Now().Add(-memoryTTL).Unix()
+		var list []*memoryEntry
+		for key, e := range s.memory {
+			if e.UpdatedAt < cutoff {
+				delete(s.memory, key)
+				continue
+			}
+			list = append(list, e)
 		}
-		list = list[:maxMemorySessions]
-	}
-	b, err := json.Marshal(struct {
-		Entries []*memoryEntry `json:"entries"`
-	}{list})
-	if err != nil {
-		return
-	}
-	config.WithFileLock(memoryPath(), func() error {
+		sort.Slice(list, func(i, j int) bool { return list[i].UpdatedAt > list[j].UpdatedAt })
+		if len(list) > maxMemorySessions {
+			for _, e := range list[maxMemorySessions:] {
+				delete(s.memory, e.Key)
+			}
+			list = list[:maxMemorySessions]
+		}
+		b, err := json.Marshal(struct {
+			Entries []*memoryEntry `json:"entries"`
+		}{list})
+		if err != nil {
+			return err
+		}
 		return config.WritePrivate(memoryPath(), b)
 	})
+	if err == nil {
+		s.dirtyMemory = nil
+	}
 }
 
 var stopwords = map[string]bool{
@@ -485,6 +512,7 @@ func (s *Server) indexRotatedLocked(sessionStoreKey string, older []Turn) {
 		entry.Segments = entry.Segments[1:]
 	}
 	entry.UpdatedAt = now
+	s.markDirtyLocked(&s.dirtyMemory, key)
 	s.saveMemoryLocked()
 }
 

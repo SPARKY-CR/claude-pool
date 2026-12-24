@@ -38,11 +38,18 @@ func PaletteFor(style string, color bool) Palette {
 const Reset = "\x1b[0m"
 const Bold = "\x1b[1m"
 
+// Width is the usable terminal width: an explicit $COLUMNS wins,
+// then the real terminal size via ioctl, then 80. Before, only
+// $COLUMNS was read, so the wide layout was almost never used
+// (C-35).
 func Width() int {
 	if v := os.Getenv("COLUMNS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 10 {
 			return n
 		}
+	}
+	if n := terminalWidth(); n > 10 {
+		return n
 	}
 	return 80
 }

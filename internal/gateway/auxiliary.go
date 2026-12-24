@@ -32,18 +32,39 @@ func isAuxiliary(req gwRequest) bool {
 	if len(req.Tools) > 0 || len(req.Turns) == 0 || len(req.Turns) > 3 {
 		return false
 	}
-	var text strings.Builder
-	text.WriteString(req.System)
+	var userText strings.Builder
 	for _, t := range req.Turns {
 		if t.Role == "tool" {
 			return false
 		}
-		text.WriteString("\n")
-		text.WriteString(t.Text)
+		userText.WriteString("\n")
+		userText.WriteString(t.Text)
 	}
-	lower := strings.ToLower(text.String())
+	// A signal in the system prompt is the agent talking about its
+	// own side call, so the loose patterns are safe there. The same
+	// words in a user turn are just as often an ordinary request
+	// ("write a title for my essay", "summarize the context of
+	// this article"), so user text needs the stronger signal that
+	// the subject is the conversation itself; otherwise a plain
+	// chat turn is diverted to the auxiliary chat and never
+	// tracked as a session.
+	if auxSignal(strings.ToLower(req.System), false) {
+		return true
+	}
+	return auxSignal(strings.ToLower(userText.String()), true)
+}
+
+// auxSignal matches title-generation and summarization/compression
+// phrasing. strict (user text) additionally requires the subject
+// to be the conversation/chat, not an essay or an article.
+func auxSignal(lower string, strict bool) bool {
+	aboutConversation := strings.Contains(lower, "conversation") ||
+		strings.Contains(lower, "chat history") ||
+		strings.Contains(lower, "this chat") ||
+		strings.Contains(lower, "the chat")
 	// Title generation: short, mentions a title and creating one.
-	if strings.Contains(lower, "title") && text.Len() <= 4000 {
+	if strings.Contains(lower, "title") && len(lower) <= 4000 &&
+		(!strict || aboutConversation) {
 		for _, verb := range []string{
 			"generate", "create", "write", "produce", "give",
 			"suggest", "come up with", "short title",
@@ -56,13 +77,8 @@ func isAuxiliary(req gwRequest) bool {
 	// Summarization / context compression of a conversation.
 	summary := strings.Contains(lower, "summar") ||
 		strings.Contains(lower, "compress")
-	subject := strings.Contains(lower, "conversation") ||
-		strings.Contains(lower, "chat history") ||
-		strings.Contains(lower, "context")
-	if summary && subject {
-		return true
-	}
-	return false
+	subject := aboutConversation || (!strict && strings.Contains(lower, "context"))
+	return summary && subject
 }
 
 // revalidateAfter is how old a limited mark may be before it is
@@ -190,7 +206,11 @@ func (s *Server) markLimitedFromError(ctx context.Context, info *reqLogInfo, acc
 	if te != nil && te.RetryAfter != "" {
 		retryAfter = te.RetryAfter
 		if reset == 0 {
-			if secs, err := strconv.ParseInt(strings.TrimSpace(te.RetryAfter), 10, 64); err == nil && secs > 0 {
+			// retryAfterSeconds accepts both delta-seconds and
+			// HTTP-date forms; parsing only integers here marked
+			// a date-form 429 with a 300s guess instead of its
+			// real reset.
+			if secs := retryAfterSeconds(te.RetryAfter); secs > 0 {
 				reset = time.Now().Unix() + secs
 				source = "retry_after"
 			}

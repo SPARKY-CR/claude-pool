@@ -239,7 +239,9 @@ func Restore(args []string, proxy string) error {
 	}
 	sub := p
 	sub.Accounts = chosen
-	saved, _, err := backup.Apply(sub, mode, nil)
+	// Cancelled accounts keep their same-name local account in
+	// replace mode: "save nothing for these" is not "delete".
+	saved, _, err := backup.ApplyKeeping(sub, mode, nil, skippedNames)
 	fmt.Print(restoreSummary(saved, skippedNames, mode))
 	return err
 }

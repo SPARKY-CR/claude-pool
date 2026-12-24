@@ -38,11 +38,30 @@ class FakeResponse:
         pass
 
 
+class FakeCurl:
+    def __init__(self):
+        self.opts = {}
+
+    def setopt(self, opt, value):
+        self.opts[int(opt)] = value
+
+
 class FakeSession:
     def __init__(self):
         self.calls = []
+        self.curl = FakeCurl()
 
-    def request(self, method, url, **kwargs):
+    # Explicit signature mirroring curl_cffi Session.request:
+    # no **kwargs, so an unsupported kwarg (curl_options) fails
+    # here exactly as it did in production instead of being
+    # silently swallowed by the fake.
+    def request(self, method, url, headers=None, stream=None,
+                timeout=None, allow_redirects=None, proxies=None,
+                data=None):
+        kwargs = {"headers": headers, "stream": stream,
+                  "timeout": timeout,
+                  "allow_redirects": allow_redirects,
+                  "proxies": proxies, "data": data}
         self.calls.append((method, url, kwargs))
         return FakeResponse()
 
@@ -320,8 +339,8 @@ class SidecarTest(unittest.TestCase):
         with self.post(env) as r:
             r.read()
         kwargs = self.session.calls[0][2]
-        self.assertIn("curl_options", kwargs)
-        self.assertEqual(sorted(kwargs["curl_options"].values()), [1, 120])
+        self.assertNotIn("curl_options", kwargs)
+        self.assertEqual(sorted(self.session.curl.opts.values()), [1, 120])
 
     def test_forward_idle_abort_configurable_and_disableable(self):
         with unittest.mock.patch.dict(
@@ -335,6 +354,15 @@ class SidecarTest(unittest.TestCase):
                 os.environ, {"IMPERSONATE_IDLE_TIMEOUT_SECONDS": "junk"}):
             self.assertEqual(
                 sorted(sidecar.idle_curl_options().values()), [1, 120])
+        # Disabled clears a value an earlier request set on the
+        # pooled session's Curl handle.
+        self.session.curl.opts[20] = 120
+        with unittest.mock.patch.dict(
+                os.environ, {"IMPERSONATE_IDLE_TIMEOUT_SECONDS": "0"}):
+            sidecar.forward(self.session, "GET",
+                            "https://claude.ai/api/organizations",
+                            {}, b"")
+        self.assertEqual(self.session.curl.opts[20], 0)
 
     def test_handler_socket_timeout_set(self):
         # A client stalling mid-envelope must not pin a thread.

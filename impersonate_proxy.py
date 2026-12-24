@@ -304,9 +304,23 @@ def forward(session, method, url, headers, body):
     timeout = _env_seconds("IMPERSONATE_TIMEOUT_SECONDS", 600)
     kwargs = {"headers": clean, "stream": True, "timeout": max(1, timeout),
               "allow_redirects": False}
+    # curl_cffi Session.request() has no curl_options kwarg (that
+    # is only on the module-level helpers); passing it raised
+    # TypeError on every request. Set the low-speed options on
+    # this thread's Curl handle instead. Sessions are locked per
+    # account, so this cannot race another request. A disabled
+    # idle window clears any value a previous request set.
     idle_options = idle_curl_options()
-    if idle_options:
-        kwargs["curl_options"] = idle_options
+    curl = getattr(session, "curl", None)
+    if curl is not None:
+        try:
+            if idle_options:
+                for opt, value in idle_options.items():
+                    curl.setopt(opt, value)
+            else:
+                curl.setopt(20, 0)  # LOW_SPEED_TIME off
+        except Exception:
+            pass  # idle abort is best-effort; never break the request
     proxy = os.environ.get("IMPERSONATE_PROXY", "")
     if proxy:
         kwargs["proxies"] = {"http": proxy, "https": proxy}

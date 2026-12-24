@@ -4,6 +4,8 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"os"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -46,5 +48,26 @@ func TestVerifyReleaseSignature(t *testing.T) {
 		if err := verifyReleaseSignature(tc[0], tc[1], tc[2]); err == nil {
 			t.Errorf("%s accepted", name)
 		}
+	}
+}
+
+// The embedded key must be a real 32-byte Ed25519 public key and
+// must match install.sh exactly, so installer and updater can
+// never verify against different keys.
+func TestEmbeddedReleasePublicKeyMatchesInstaller(t *testing.T) {
+	pub, err := base64.StdEncoding.DecodeString(releasePublicKeyB64)
+	if err != nil || len(pub) != ed25519.PublicKeySize {
+		t.Fatalf("embedded release public key malformed: %v", err)
+	}
+	installer, err := os.ReadFile("../../install.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^RELEASE_PUBKEY_B64="([^"]*)"`).FindSubmatch(installer)
+	if m == nil {
+		t.Fatal("RELEASE_PUBKEY_B64 not found in install.sh")
+	}
+	if string(m[1]) != releasePublicKeyB64 {
+		t.Fatal("install.sh public key differs from embedded key")
 	}
 }

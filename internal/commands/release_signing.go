@@ -20,7 +20,7 @@ import (
 // (transition state). Once a key is embedded, a missing,
 // malformed, wrong-key or tampered signature fails closed: the
 // installer is never executed.
-const releasePublicKeyB64 = ""
+const releasePublicKeyB64 = "NZqbKFgc48P6/C1+au/bvQbw0NY8bNuPvwKcA6qKnMk="
 
 // verifyReleaseSignature checks the detached Ed25519 signature
 // (base64, as published in SHA256SUMS.txt.sig) over the exact

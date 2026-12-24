@@ -22,7 +22,7 @@ REPO="SPARKY-CR/claude-pool"
 # ci/gen-signing-key.sh. Empty = signing not configured yet
 # (transition: checksum-only with a printed warning). Once set,
 # signature verification is mandatory and fails closed.
-RELEASE_PUBKEY_B64=""
+RELEASE_PUBKEY_B64="NZqbKFgc48P6/C1+au/bvQbw0NY8bNuPvwKcA6qKnMk="
 TMP_DIR=""
 
 cleanup() {

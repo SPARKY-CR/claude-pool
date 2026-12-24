@@ -90,7 +90,11 @@ type forwardRequest struct {
 // doViaSidecar sends the request envelope to the sidecar and returns
 // the upstream response with its body still streaming.
 func (c *Client) doViaSidecar(ctx context.Context, method, target string, header http.Header, payload []byte) (*http.Response, error) {
-	if !ValidImpersonateURL(c.Impersonate) {
+	return c.doViaSidecarURL(ctx, method, target, header, payload, c.Impersonate)
+}
+
+func (c *Client) doViaSidecarURL(ctx context.Context, method, target string, header http.Header, payload []byte, sidecarURL string) (*http.Response, error) {
+	if !ValidImpersonateURL(sidecarURL) {
 		return nil, &Error{Msg: "Error: impersonate sidecar URL must be loopback, e.g. http://127.0.0.1:8790."}
 	}
 	flat := map[string]string{}
@@ -107,7 +111,7 @@ func (c *Client) doViaSidecar(ctx context.Context, method, target string, header
 		env.BodyB64 = base64.StdEncoding.EncodeToString(payload)
 	}
 	b, _ := json.Marshal(env)
-	req, err := http.NewRequestWithContext(ctx, "POST", c.Impersonate+"/forward", bytes.NewReader(b))
+	req, err := http.NewRequestWithContext(ctx, "POST", sidecarURL+"/forward", bytes.NewReader(b))
 	if err != nil {
 		return nil, err
 	}
@@ -125,7 +129,7 @@ func (c *Client) doViaSidecar(ctx context.Context, method, target string, header
 			// sidecar connection is the cancellation signal.
 			return nil, ctx.Err()
 		}
-		return nil, &Error{Msg: "Impersonate sidecar unreachable at " + c.Impersonate + ". Start it first: python3 lib/impersonate_proxy.py"}
+		return nil, &Error{Msg: "Impersonate sidecar unreachable at " + sidecarURL + ". Start it first: python3 lib/impersonate_proxy.py"}
 	}
 	if resp.Header.Get("X-Impersonate-Error") != "" {
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))

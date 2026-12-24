@@ -391,6 +391,13 @@ type Client struct {
 	// Impersonate is the localhost sidecar base URL ("" = off).
 	Impersonate      string
 	ImpersonateToken string
+	// WarpMode is off|on|auto (see warp.go). WarpProxy is the
+	// local WARP SOCKS5 endpoint; WarpImpersonate is the
+	// warp-routed sidecar URL when one was auto-started.
+	WarpMode        string
+	WarpProxy       string
+	WarpImpersonate string
+	warpHTTP        *http.Client
 }
 
 func New(cookie, proxy string) (*Client, error) {
@@ -413,6 +420,34 @@ func NewFull(cookie, proxy, impersonate string) (*Client, error) {
 	}
 	c := &Client{Cookie: cookie, Proxy: proxy, Base: strings.TrimSuffix(base, "/"), HTTP: hc}
 	c.Impersonate = ResolveImpersonate(impersonate)
+	c.WarpMode, c.WarpProxy = ResolveWarp()
+	if c.WarpMode != WarpOff {
+		if !ValidProxy(c.WarpProxy) {
+			return nil, &Error{Msg: "Error: bad WARP proxy address. Use socks5h://127.0.0.1:40000 (warp-cli proxy mode) or --warp off."}
+		}
+		whc, err := httpClient(c.WarpProxy)
+		if err != nil {
+			return nil, err
+		}
+		c.warpHTTP = whc
+		c.WarpImpersonate = WarpImpersonateURL()
+		if c.WarpImpersonate != "" && !ValidImpersonateURL(c.WarpImpersonate) {
+			return nil, &Error{Msg: "Error: WARP sidecar URL must be loopback, e.g. http://127.0.0.1:8791."}
+		}
+		if c.WarpMode == WarpOn && proxy == "" {
+			// "On" must guarantee WARP egress: prefer the
+			// warp-routed sidecar; without one, go direct
+			// through the WARP proxy instead of a sidecar
+			// whose upstream is unknown.
+			if c.WarpImpersonate != "" {
+				c.Impersonate = c.WarpImpersonate
+			} else {
+				c.Impersonate = ""
+				c.HTTP = c.warpHTTP
+				c.Proxy = c.WarpProxy
+			}
+		}
+	}
 	if c.Impersonate != "" {
 		if !ValidImpersonateURL(c.Impersonate) {
 			return nil, &Error{Msg: "Error: impersonate sidecar URL must be loopback, e.g. http://127.0.0.1:8790."}
@@ -473,10 +508,35 @@ func (c *Client) do(ctx context.Context, method, path, accept string, payload an
 // doRaw sends pre-marshaled bytes; gzipBody compresses them like
 // the browser, extra adds browser client headers.
 func (c *Client) doRaw(ctx context.Context, method, path, accept string, payloadBytes []byte, extra map[string]string, gzipBody bool) (*http.Response, error) {
+	resp, err := c.doAttempt(ctx, method, path, accept, payloadBytes, extra, gzipBody, false)
+	if err != nil && c.WarpMode == WarpAuto && c.Proxy == "" && ctx.Err() == nil && IsCloudflareBlock(err) {
+		// Auto mode: a Cloudflare block (only that) is retried
+		// once through WARP. The blocked request never reached
+		// the app, so the retry cannot duplicate a message.
+		return c.doAttempt(ctx, method, path, accept, payloadBytes, extra, gzipBody, true)
+	}
+	return resp, err
+}
+
+func (c *Client) doAttempt(ctx context.Context, method, path, accept string, payloadBytes []byte, extra map[string]string, gzipBody bool, viaWarp bool) (*http.Response, error) {
 	payload := payloadBytes
 	var resp *http.Response
 	var err error
-	if c.Impersonate != "" {
+	impersonate := c.Impersonate
+	hc := c.HTTP
+	effProxy := c.Proxy
+	if viaWarp {
+		impersonate = c.WarpImpersonate
+		hc = c.warpHTTP
+		effProxy = c.WarpProxy
+		if hc == nil {
+			hc, err = httpClient(c.WarpProxy)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if impersonate != "" {
 		// Route through the localhost curl_cffi sidecar. The proxy
 		// setting does not apply here; the sidecar does the egress
 		// (it accepts its own upstream proxy via IMPERSONATE_PROXY).
@@ -493,7 +553,7 @@ func (c *Client) doRaw(ctx context.Context, method, path, accept string, payload
 			body = gzipBytes(body)
 			probe.Header.Set("Content-Encoding", "gzip")
 		}
-		resp, err = c.doViaSidecar(ctx, method, c.Base+path, probe.Header, body)
+		resp, err = c.doViaSidecarURL(ctx, method, c.Base+path, probe.Header, body, impersonate)
 		if err != nil {
 			return nil, err
 		}
@@ -517,15 +577,18 @@ func (c *Client) doRaw(ctx context.Context, method, path, accept string, payload
 		if gzipBody && len(payloadBytes) > 0 {
 			req.Header.Set("Content-Encoding", "gzip")
 		}
-		resp, err = c.HTTP.Do(req)
+		resp, err = hc.Do(req)
 		if err != nil {
 			if ctx.Err() != nil {
 				// Client disconnect or upstream timeout: surface it
 				// as-is so callers stop instead of retrying.
 				return nil, ctx.Err()
 			}
-			if c.Proxy != "" {
-				return nil, &Error{Msg: "Proxy unreachable: " + MaskProxy(c.Proxy) + ". Check the proxy app/address, or turn it off with /proxy off."}
+			if effProxy != "" {
+				if viaWarp || (c.WarpMode == WarpOn && effProxy == c.WarpProxy) {
+					return nil, &Error{Msg: "WARP proxy unreachable: " + MaskProxy(effProxy) + ". Start WARP in proxy mode (warp-cli mode proxy; warp-cli connect), check --warp-proxy, or use --warp off."}
+				}
+				return nil, &Error{Msg: "Proxy unreachable: " + MaskProxy(effProxy) + ". Check the proxy app/address, or turn it off with /proxy off."}
 			}
 			return nil, &Error{Msg: "Network error. Check your connection and try again."}
 		}

@@ -82,9 +82,16 @@ Aliases: /n new, /m model, /s status, /h help, /q exit.
 Type / then Tab to complete a command.
 Multiline: end a line with \ to continue, or use /paste.
 Ctrl+C stops a reply; the app stays open.
-Setup:  claude setup [--account main] [--proxy <url>]
-Chat:   claude [--account main] [--proxy <url>] [--style warm]
-Serve:  claude serve [--port 8787] [--impersonate http://127.0.0.1:8790]
+Setup:  claude setup [--account main] [--proxy <url>] [--warp off|on|auto]
+Chat:   claude [--account main] [--proxy <url>] [--warp off|on|auto] [--style warm]
+Serve:  claude serve [--port 8787] [--impersonate http://127.0.0.1:8790] [--warp off|on|auto]
+WARP:   --warp on    Always egress through local WARP proxy (socks5h://127.0.0.1:40000)
+        --warp auto  Direct first; retry through WARP only after a Cloudflare block
+        --warp off   Never use WARP (default). Choice is saved.
+        Needs WARP in proxy mode (warp-cli mode proxy; warp-cli connect).
+        --warp-proxy <url> overrides the endpoint. An explicit --proxy wins.
+        Termux: warp-cli does not run there; the WARP app VPN has no local
+        proxy, so direct mode already uses it when the VPN is on.
 Backup: claude backup [file] [--stdout]  (encrypted accounts)
 Restore: claude restore <file> [--merge|--replace] [--no-validate]
          claude restore --stdin   (paste backup text, Enter, then passphrase)
@@ -384,6 +391,25 @@ func setupWithIO(account, proxy string, u *setupIO) error {
 	} else if imp == "" {
 		u.println(render.OK("No proxy.", p, u.color))
 	}
+	warpMode, warpEndpoint := transport.ResolveWarp()
+	if proxy == "" || proxy == "off" {
+		u.println(render.Hint("WARP egress: off = direct, on = always via WARP, auto = WARP only after a Cloudflare block.", p, u.color, u.width)...)
+		u.println(render.Hint("Needs a local WARP proxy ("+transport.MaskProxy(warpEndpoint)+"); on Termux keep off and use the WARP app VPN.", p, u.color, u.width)...)
+		answer := strings.ToLower(strings.TrimSpace(u.readVisible(fmt.Sprintf("     WARP (off/on/auto) [%s]: ", warpMode))))
+		if answer != "" {
+			if !transport.ValidWarpMode(answer) {
+				u.println(render.Bad("Bad WARP mode: "+answer, p, u.color, u.width)...)
+				u.println(render.Hint("Use off, on or auto, then run setup again.", p, u.color, u.width)...)
+				return fmt.Errorf("bad WARP mode. Use off, on or auto")
+			}
+			warpMode = answer
+		}
+		transport.SaveWarp(warpMode, "")
+		os.Setenv("CLAUDE_WARP", warpMode)
+		u.println(render.OK("WARP: "+transport.WarpStatus(), p, u.color))
+	} else {
+		u.println(render.Hint("Proxy set, so WARP is not used (proxy wins).", p, u.color, u.width)...)
+	}
 	u.println("")
 	u.println(render.Step(3, "Checking your account", p, u.color))
 	seenOrg := map[string]bool{}
@@ -468,6 +494,7 @@ func setupWithIO(account, proxy string, u *setupIO) error {
 	u.println(render.Panel([][2]string{
 		{"Account", strings.Join(savedNames, ", ")},
 		{"Proxy", proxyShown},
+		{"WARP", transport.WarpStatus()},
 		{"Chat", SelfCmd() + " --account " + savedNames[0]},
 		{"API", SelfCmd() + " serve"},
 		{"Health", SelfCmd() + " accounts"},

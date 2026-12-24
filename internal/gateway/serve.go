@@ -63,6 +63,7 @@ func Serve(host, port, apiKey, proxy string) error {
 	} else {
 		rows = append(rows, [2]string{"Sidecar", "off (direct; enable: pip install curl_cffi)"})
 	}
+	rows = append(rows, [2]string{"WARP", transport.WarpStatus()})
 	model := config.Get("model")
 	if model == "" && len(accounts) > 0 {
 		model = config.Get("health_default_model_" + accounts[0])
@@ -121,6 +122,7 @@ func Serve(host, port, apiKey, proxy string) error {
 		"address", addr,
 		"accounts", len(accounts),
 		"sidecar", gw.impersonateURL(),
+		"warp", transport.WarpStatus(),
 		"log_file", gw.logPath(),
 	)
 	srv := &http.Server{

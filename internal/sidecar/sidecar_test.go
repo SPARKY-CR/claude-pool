@@ -24,6 +24,9 @@ func TestEnsureExplicitOff(t *testing.T) {
 }
 
 func TestEnsureMissingCurlCffiNote(t *testing.T) {
+	if healthy(DefaultURL) {
+		t.Skip("a real sidecar is already running on " + DefaultURL)
+	}
 	// A fake python3 that fails the import check.
 	dir := t.TempDir()
 	py := filepath.Join(dir, "python3")

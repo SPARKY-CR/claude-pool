@@ -18,7 +18,7 @@ var version = "dev"
 func main() {
 	args := os.Args[1:]
 	var account, cookieFile, proxy, style string
-	var host, port, apiKey, impersonate string
+	var host, port, apiKey, impersonate, warp, warpProxy string
 	serve := false
 	var rest []string
 	setup := false
@@ -63,6 +63,16 @@ func main() {
 				i++
 				proxy = args[i]
 			}
+		case "--warp":
+			if i+1 < len(args) {
+				i++
+				warp = args[i]
+			}
+		case "--warp-proxy":
+			if i+1 < len(args) {
+				i++
+				warpProxy = args[i]
+			}
 		case "--style":
 			if i+1 < len(args) {
 				i++
@@ -79,6 +89,10 @@ func main() {
 				account = strings.TrimPrefix(args[i], "--account=")
 			} else if strings.HasPrefix(args[i], "--proxy=") {
 				proxy = strings.TrimPrefix(args[i], "--proxy=")
+			} else if strings.HasPrefix(args[i], "--warp-proxy=") {
+				warpProxy = strings.TrimPrefix(args[i], "--warp-proxy=")
+			} else if strings.HasPrefix(args[i], "--warp=") {
+				warp = strings.TrimPrefix(args[i], "--warp=")
 			} else if strings.HasPrefix(args[i], "--style=") {
 				style = strings.TrimPrefix(args[i], "--style=")
 			} else if strings.HasPrefix(args[i], "--host=") {
@@ -93,6 +107,30 @@ func main() {
 				rest = append(rest, args[i])
 			}
 		}
+	}
+	if warp != "" {
+		warp = strings.ToLower(strings.TrimSpace(warp))
+		if !transport.ValidWarpMode(warp) {
+			fmt.Fprintln(os.Stderr, "Error: --warp must be off, on or auto.")
+			fmt.Fprintln(os.Stderr, "Next: "+os.Args[0]+" serve --warp auto")
+			os.Exit(2)
+		}
+		if warpProxy != "" && !transport.ValidProxy(warpProxy) {
+			fmt.Fprintln(os.Stderr, "Error: bad --warp-proxy address. Use socks5h://127.0.0.1:40000.")
+			os.Exit(2)
+		}
+		// Manual choice persists, so setup/serve/chat agree.
+		os.Setenv("CLAUDE_WARP", warp)
+		if warpProxy != "" {
+			os.Setenv("CLAUDE_WARP_PROXY", warpProxy)
+		}
+		transport.SaveWarp(warp, warpProxy)
+	} else if warpProxy != "" {
+		if !transport.ValidProxy(warpProxy) {
+			fmt.Fprintln(os.Stderr, "Error: bad --warp-proxy address. Use socks5h://127.0.0.1:40000.")
+			os.Exit(2)
+		}
+		os.Setenv("CLAUDE_WARP_PROXY", warpProxy)
 	}
 	if impersonate != "" {
 		// One switch for chat, setup and serve: transport resolves
@@ -131,7 +169,8 @@ func main() {
 	needsNet := serve || setup || len(rest) == 0 ||
 		(len(rest) > 0 && (rest[0] == "accounts" || rest[0] == "health"))
 	if needsNet && transport.ResolveProxy(proxy) == "" {
-		if _, note, stop := sidecar.Ensure(); note != "" {
+		warpMode, warpEndpoint := transport.ResolveWarp()
+		if _, note, stop := sidecar.EnsureWarp(warpMode, warpEndpoint); note != "" {
 			fmt.Fprintln(os.Stderr, note)
 			defer stop()
 		} else {

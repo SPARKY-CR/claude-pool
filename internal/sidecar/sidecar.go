@@ -21,6 +21,10 @@ import (
 
 const DefaultURL = "http://127.0.0.1:8790"
 
+// WarpURL is the second sidecar instance whose egress goes
+// through the local WARP proxy (auto mode fallback).
+const WarpURL = "http://127.0.0.1:8791"
+
 // InstallHint is the exact command that enables the sidecar here.
 func InstallHint() string {
 	if os.Getenv("PREFIX") != "" || fileExists("/data/data/com.termux") {
@@ -92,6 +96,21 @@ func Ensure() (string, string, func()) {
 		os.Setenv("CLAUDE_IMPERSONATE_URL", DefaultURL)
 		return DefaultURL, "", noop
 	}
+	url, note, stop := ensureInstance("8790", "")
+	if url != "" {
+		os.Setenv("CLAUDE_IMPERSONATE_URL", url)
+	}
+	return url, note, stop
+}
+
+// ensureInstance spawns one sidecar on port with an optional
+// upstream proxy (the WARP endpoint for the warp instance).
+func ensureInstance(port, upstream string) (string, string, func()) {
+	noop := func() {}
+	url := "http://127.0.0.1:" + port
+	if healthy(url) {
+		return url, "", noop
+	}
 	script := ScriptPath()
 	if script == "" {
 		return "", "Sidecar script not found next to the binary; continuing direct. Reinstall to restore lib/impersonate_proxy.py.", noop
@@ -107,16 +126,18 @@ func Ensure() (string, string, func()) {
 	if checkErr != nil {
 		return "", "Sidecar off (curl_cffi missing); continuing direct. Enable it: " + InstallHint(), noop
 	}
-	cmd := exec.Command(py, script, "--port", "8790")
+	cmd := exec.Command(py, script, "--port", port)
+	if upstream != "" {
+		cmd.Env = append(os.Environ(), "IMPERSONATE_PROXY="+upstream)
+	}
 	cmd.Stdout, cmd.Stderr = nil, nil
 	if err := cmd.Start(); err != nil {
 		return "", fmt.Sprintf("Sidecar failed to start (%v); continuing direct.", err), noop
 	}
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
-		if healthy(DefaultURL) {
-			os.Setenv("CLAUDE_IMPERSONATE_URL", DefaultURL)
-			return DefaultURL, "", func() {
+		if healthy(url) {
+			return url, "", func() {
 				if cmd.Process != nil {
 					cmd.Process.Kill()
 					cmd.Wait()
@@ -127,7 +148,54 @@ func Ensure() (string, string, func()) {
 	}
 	cmd.Process.Kill()
 	cmd.Wait()
-	return "", "Sidecar did not come up on " + DefaultURL + "; continuing direct. Check: python3 " + script, noop
+	return "", "Sidecar did not come up on " + url + "; continuing direct. Check: python3 " + script, noop
 }
 
-var _ = strings.TrimSpace
+// EnsureWarp is Ensure plus WARP egress:
+//   - off:  plain Ensure.
+//   - on:   the sidecar itself egresses through the WARP proxy.
+//   - auto: direct sidecar first, plus a second warp-routed
+//     sidecar the transport retries through only after a
+//     Cloudflare block.
+//
+// When the sidecar cannot run, notes say so plainly and the
+// transport falls back to the WARP proxy directly (on/auto).
+func EnsureWarp(mode, warpProxy string) (string, string, func()) {
+	if mode == transport.WarpOff {
+		return Ensure()
+	}
+	noop := func() {}
+	if explicit := transport.ResolveImpersonate(""); explicit != "" {
+		// A manually started sidecar keeps its own upstream;
+		// we cannot reroute it. The transport then guarantees
+		// WARP egress directly (on) or on block retry (auto).
+		note := "WARP " + mode + ": sidecar already configured at " + explicit + "; its upstream is unchanged (set IMPERSONATE_PROXY=" + warpProxy + " on it for sidecar+WARP)."
+		if healthy(explicit) {
+			return explicit, note, noop
+		}
+		return "", note + " It is not answering; continuing without it.", noop
+	}
+	if os.Getenv("CLAUDE_IMPERSONATE_URL") == "off" {
+		return "", "WARP " + mode + " via " + transport.MaskProxy(warpProxy) + " (sidecar off).", noop
+	}
+	if mode == transport.WarpOn {
+		url, note, stop := ensureInstance("8790", warpProxy)
+		if url != "" {
+			os.Setenv("CLAUDE_IMPERSONATE_URL", url)
+			os.Setenv("CLAUDE_WARP_IMPERSONATE_URL", url)
+			return url, "WARP on: egress via " + transport.MaskProxy(warpProxy) + " (sidecar).", stop
+		}
+		return "", "WARP on via " + transport.MaskProxy(warpProxy) + " direct. " + note, stop
+	}
+	// auto
+	url, note, stop := Ensure()
+	wurl, wnote, wstop := ensureInstance("8791", warpProxy)
+	combined := func() { wstop(); stop() }
+	if wurl != "" {
+		os.Setenv("CLAUDE_WARP_IMPERSONATE_URL", wurl)
+		note = strings.TrimSpace(note + " WARP auto: direct first; Cloudflare block retries via " + transport.MaskProxy(warpProxy) + ".")
+		return url, note, combined
+	}
+	note = strings.TrimSpace(note + " WARP auto: direct first; Cloudflare block retries via " + transport.MaskProxy(warpProxy) + " direct (warp sidecar unavailable: " + wnote + ").")
+	return url, note, combined
+}

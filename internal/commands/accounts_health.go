@@ -102,7 +102,8 @@ func AccountsHealth(args []string, account, proxy string) error {
 		fmt.Println("Network timeout reaching claude.ai: check connection/VPN, set a proxy in setup, or enable the sidecar: " + sidecarHintText())
 	}
 	if summary["cloudflare"] > 0 {
-		fmt.Println("Cloudflare-blocked: retry with --proxy socks5h://host:port or --impersonate http://127.0.0.1:8790")
+		fmt.Println("Cloudflare-blocked: retry with --warp auto (local WARP proxy), --proxy socks5h://host:port or --impersonate http://127.0.0.1:8790")
+		fmt.Println("WARP: " + transport.WarpStatus())
 	}
 	if summary["invalid"] > 0 {
 		fmt.Println("Invalid accounts are skipped by the pool until a check finds them valid again.")

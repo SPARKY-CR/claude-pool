@@ -507,6 +507,40 @@ adds an upstream proxy for the sidecar's egress (the gateway's own
 passes through chunked. Tests: `python3 -m unittest
 test_impersonate_proxy`.
 
+### Still Cloudflare-blocked? WARP egress (off / on / auto)
+
+Cloudflare WARP in proxy mode exposes a local SOCKS5 proxy
+(`warp-cli mode proxy`, then `warp-cli connect`; default
+`127.0.0.1:40000`). Egressing through it gives requests a WARP
+address, which passes challenges that block some datacenter or
+phone addresses. It is off by default and nothing changes
+without it:
+
+```sh
+./claude serve --warp auto   # direct first; WARP only after a Cloudflare block
+./claude serve --warp on     # always egress through WARP
+./claude serve --warp off    # never use WARP (default)
+```
+
+The choice is saved (`warp=` in `~/.claude_cli.conf`; or
+`CLAUDE_WARP=auto`), so chat, setup, accounts and serve agree,
+and each screen shows the current WARP status. Setup also asks.
+`--warp-proxy socks5h://host:port` (or `CLAUDE_WARP_PROXY` /
+`warp_proxy=`) overrides the endpoint. An explicit `--proxy`
+always wins over WARP. In auto mode only a Cloudflare block is
+retried through WARP, once; rate limits, bad cookies and
+network errors are not. With the sidecar available, on/auto
+keep the browser fingerprint (auto uses a second sidecar on
+127.0.0.1:8791 whose egress is WARP); without it, WARP is used
+directly. If the WARP proxy is not running, the error says so
+and how to start it.
+
+Termux/Android: `warp-cli` does not run there and the WARP app
+is a VPN with no local proxy endpoint, so `--warp` has nothing
+to connect to on a phone. Keep it off there: with the WARP app
+VPN on, direct mode already egresses through WARP; otherwise
+use `--proxy` with a proxy app that provides a local endpoint.
+
 ### Keep it alive without systemd: watchdog
 
 `lib/claude-gateway-watchdog.sh` starts the sidecar

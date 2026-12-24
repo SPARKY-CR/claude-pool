@@ -532,7 +532,14 @@ The choice is saved (`warp=` in `~/.claude_cli.conf`; or
 `CLAUDE_WARP=auto`), so chat, setup, accounts and serve agree,
 and each screen shows the current WARP status. Setup also asks.
 `--warp-proxy socks5h://host:port` (or `CLAUDE_WARP_PROXY` /
-`warp_proxy=`) overrides the endpoint. An explicit `--proxy`
+`warp_proxy=`) overrides the endpoint — e.g. a wireproxy WARP
+setup usually listens on `socks5h://127.0.0.1:1081`, not the
+warp-cli default 40000. Setup probes the endpoint before
+validating: if it does not answer, setup asks for the right
+address, and WARP `on` with no reachable proxy fails with a
+clear error instead of a Cloudflare-block message. Choosing
+WARP (or no proxy) in setup also clears any stale saved proxy,
+so it cannot silently override WARP during validation. An explicit `--proxy`
 always wins over WARP. In auto mode only a Cloudflare block is
 retried through WARP, once; rate limits, bad cookies and
 network errors are not. With the sidecar available, on/auto

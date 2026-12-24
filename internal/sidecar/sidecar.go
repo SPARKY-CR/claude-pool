@@ -115,8 +115,8 @@ func ensureInstance(port, upstream string) (string, string, func()) {
 	if script == "" {
 		return "", "Sidecar script not found next to the binary; continuing direct. Reinstall to restore lib/impersonate_proxy.py.", noop
 	}
-	py, err := exec.LookPath("python3")
-	if err != nil {
+	py := findPython(script)
+	if py == "" {
 		return "", "Sidecar off (no python3); continuing direct. Enable it: " + InstallHint(), noop
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
@@ -198,4 +198,35 @@ func EnsureWarp(mode, warpProxy string) (string, string, func()) {
 	}
 	note = strings.TrimSpace(note + " WARP auto: direct first; Cloudflare block retries via " + transport.MaskProxy(warpProxy) + " direct (warp sidecar unavailable: " + wnote + ").")
 	return url, note, combined
+}
+
+// findPython prefers a venv next to the binary or script (server
+// installs keep curl_cffi there, not in system python3), then
+// falls back to python3 on PATH.
+func findPython(script string) string {
+	var dirs []string
+	if exe, err := os.Executable(); err == nil {
+		if r, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = r
+		}
+		dirs = append(dirs, filepath.Dir(exe))
+	}
+	if script != "" {
+		d := filepath.Dir(script)
+		dirs = append(dirs, d, filepath.Dir(d))
+	}
+	for _, d := range dirs {
+		for _, cand := range []string{
+			filepath.Join(d, "venv", "bin", "python"),
+			filepath.Join(d, "venv", "bin", "python3"),
+		} {
+			if fileExists(cand) {
+				return cand
+			}
+		}
+	}
+	if py, err := exec.LookPath("python3"); err == nil {
+		return py
+	}
+	return ""
 }

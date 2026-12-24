@@ -126,13 +126,26 @@ func ValidProxy(raw string) bool {
 	return false
 }
 func ResolveProxy(explicit string) string {
+	// "off"/"none" explicitly means no proxy: it must override a
+	// stale saved proxy, otherwise setup choosing WARP (or no
+	// proxy) silently keeps egressing through the old proxy and
+	// the WARP auto-retry never runs (proxy wins).
+	if explicit == "off" || explicit == "none" {
+		return ""
+	}
 	if explicit != "" {
 		return explicit
 	}
 	if v := os.Getenv("CLAUDE_PROXY"); v != "" {
+		if v == "off" || v == "none" {
+			return ""
+		}
 		return v
 	}
 	if v := config.Get("proxy"); v != "" {
+		if v == "off" || v == "none" {
+			return ""
+		}
 		return v
 	}
 	b, err := os.ReadFile(config.ProxyPath())
@@ -555,6 +568,12 @@ func (c *Client) doAttempt(ctx context.Context, method, path, accept string, pay
 		}
 		resp, err = c.doViaSidecarURL(ctx, method, c.Base+path, probe.Header, body, impersonate)
 		if err != nil {
+			if viaWarp || (c.WarpMode == WarpOn && impersonate == c.WarpImpersonate && impersonate != "") {
+				// The warp-routed sidecar failed: most often its
+				// upstream WARP proxy is not running. Say that
+				// plainly instead of a generic sidecar error.
+				return nil, WarpUnreachableError(c.WarpProxy)
+			}
 			return nil, err
 		}
 	} else {
@@ -586,7 +605,7 @@ func (c *Client) doAttempt(ctx context.Context, method, path, accept string, pay
 			}
 			if effProxy != "" {
 				if viaWarp || (c.WarpMode == WarpOn && effProxy == c.WarpProxy) {
-					return nil, &Error{Msg: "WARP proxy unreachable: " + MaskProxy(effProxy) + ". Start WARP in proxy mode (warp-cli mode proxy; warp-cli connect), check --warp-proxy, or use --warp off."}
+					return nil, WarpUnreachableError(effProxy)
 				}
 				return nil, &Error{Msg: "Proxy unreachable: " + MaskProxy(effProxy) + ". Check the proxy app/address, or turn it off with /proxy off."}
 			}

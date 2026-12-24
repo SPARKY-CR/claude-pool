@@ -2,6 +2,10 @@ package commands
 
 import (
 	"bytes"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -14,7 +18,6 @@ func writeTestAccount(name, session string) error {
 	return config.WritePrivate(transport.AccountFile(name), []byte(session))
 }
 func setTestEmail(name, email string) { accounts.SetEmail(name, email) }
-
 
 func fakeIO(hidden, visible []string) (*setupIO, *bytes.Buffer, *[]string) {
 	out := &bytes.Buffer{}
@@ -135,5 +138,82 @@ func TestResolveSetupNameEmailDuplicateAndCollision(t *testing.T) {
 	name, updated = resolveSetupName("", "carol@example.com", "org-3", "carol-session", "")
 	if name == "carol_example_com" || updated {
 		t.Fatalf("collision = %q updated=%v", name, updated)
+	}
+}
+
+// Regression: stale saved proxy + WARP auto in setup. Blank proxy
+// answer must clear the saved proxy so validation's Cloudflare
+// block retries through WARP and the account is saved.
+func TestSetupWarpAutoClearsStaleProxyAndSaves(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	// Direct route: Cloudflare block. WARP sidecar route: orgs +
+	// bootstrap success (fake email only).
+	direct := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(403)
+		w.Write([]byte("<title>Just a moment...</title> challenge-platform"))
+	}))
+	defer direct.Close()
+	warpSidecar := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// The sidecar envelope carries the target URL in the body;
+		// answer by call order instead: orgs first, bootstrap next.
+		if strings.Contains(r.URL.Path, "forward") {
+			body, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(body), "bootstrap") {
+				w.Write([]byte(`{"account":{"email_address":"alice@example.com"},"model_selector_config":[{"id":"chat","models":[{"id":"claude-sonnet-9-9","name":"Sonnet","section":"main"}]}],"model_selector_state":[{"id":"chat","model":"claude-sonnet-9-9"}]}`))
+				return
+			}
+		}
+		w.Write([]byte(`[{"uuid":"org-1","capabilities":["chat"]}]`))
+	}))
+	defer warpSidecar.Close()
+	t.Setenv("CLAUDE_BASE_URL", direct.URL)
+	t.Setenv("CLAUDE_IMPERSONATE_URL", "off")
+	t.Setenv("CLAUDE_WARP_IMPERSONATE_URL", warpSidecar.URL)
+	// Reachable WARP proxy endpoint (TCP answers; sidecar does egress).
+	t.Setenv("CLAUDE_WARP_PROXY", "socks5h://"+strings.TrimPrefix(warpSidecar.URL, "http://"))
+	t.Setenv("CLAUDE_PROXY", "")
+	// Stale saved proxy that used to defeat WARP.
+	if err := transport.SaveProxy("http://127.0.0.1:9"); err != nil {
+		t.Fatal(err)
+	}
+	u, out, _ := fakeIO(
+		[]string{"sk-ant-fake-session", ""},
+		[]string{"", "auto"}, // no proxy, WARP auto
+	)
+	if err := setupWithIO("", "", u); err != nil {
+		t.Fatalf("setup must save via WARP retry: %v\n%s", err, out.String())
+	}
+	if got := transport.ResolveProxy(""); got != "" {
+		t.Fatalf("stale proxy not cleared: %q", got)
+	}
+	if _, err := os.Stat(transport.AccountFile("alice_example_com")); err != nil {
+		t.Fatalf("account not saved by email: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "Setup complete") {
+		t.Fatalf("missing completion:\n%s", out.String())
+	}
+}
+
+// WARP on with an unreachable proxy: clear early error, no save,
+// no misleading cf_clearance advice.
+func TestSetupWarpOnUnreachableClearError(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CLAUDE_IMPERSONATE_URL", "off")
+	t.Setenv("CLAUDE_WARP_PROXY", "socks5h://127.0.0.1:1")
+	t.Setenv("CLAUDE_PROXY", "")
+	u, out, _ := fakeIO(
+		[]string{"sk-ant-fake-session", ""},
+		[]string{"", "on", ""}, // no proxy, WARP on, keep endpoint
+	)
+	err := setupWithIO("", "", u)
+	if err == nil || !strings.Contains(err.Error(), "WARP proxy unreachable") {
+		t.Fatalf("want clear WARP error, got %v\n%s", err, out.String())
+	}
+	if strings.Contains(out.String(), "cf_clearance") {
+		t.Fatalf("misleading cf_clearance advice:\n%s", out.String())
+	}
+	if names := transport.ListAccounts(); len(names) != 0 {
+		t.Fatalf("nothing must be saved, got %v", names)
 	}
 }

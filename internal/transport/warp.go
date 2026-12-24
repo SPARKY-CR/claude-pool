@@ -2,8 +2,11 @@ package transport
 
 import (
 	"errors"
+	"net"
+	"net/url"
 	"os"
 	"strings"
+	"time"
 
 	"claude/internal/config"
 )
@@ -107,4 +110,28 @@ func WarpStatus() string {
 func IsCloudflareBlock(err error) bool {
 	var te *Error
 	return errors.As(err, &te) && te.CF
+}
+
+// WarpProxyReachable reports whether something answers TCP at the
+// WARP proxy endpoint. Setup probes it before validating so a
+// missing WARP proxy is a clear, early error instead of a
+// Cloudflare-block message after the cookie paste.
+func WarpProxyReachable(proxy string) bool {
+	u, err := url.Parse(proxy)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	conn, err := net.DialTimeout("tcp", u.Host, 2*time.Second)
+	if err != nil {
+		return false
+	}
+	conn.Close()
+	return true
+}
+
+// WarpUnreachableError is the one clear error for a WARP proxy
+// that is not answering, with the exact fixes (warp-cli proxy
+// mode defaults to 40000; wireproxy setups often use 1081).
+func WarpUnreachableError(proxy string) error {
+	return &Error{Msg: "WARP proxy unreachable: " + MaskProxy(proxy) + ". Start WARP in proxy mode (warp-cli mode proxy; warp-cli connect), or point --warp-proxy at your WARP SOCKS5 endpoint (wireproxy often socks5h://127.0.0.1:1081), or use --warp off."}
 }

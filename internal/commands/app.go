@@ -21,6 +21,7 @@ import (
 	"claude/internal/config"
 	"claude/internal/render"
 	"claude/internal/session"
+	"claude/internal/sidecar"
 	"claude/internal/term"
 	"claude/internal/transport"
 )
@@ -445,22 +446,36 @@ func setupWithIO(account, proxy string, u *setupIO) error {
 	u.println("")
 	u.println(render.Step(2, "Proxy (optional)", p, u.color))
 	imp := transport.ResolveImpersonate("")
+	// An explicit proxy (flag or typed here) wins over WARP. A
+	// blank answer means "no proxy" and must clear any stale
+	// saved proxy: before, blank left the old saved proxy in
+	// place, validation egressed through it, and the WARP
+	// auto-retry never ran (proxy wins), so setup failed with a
+	// Cloudflare block even after choosing WARP auto.
+	explicitProxy := proxy != "" && proxy != "off"
 	if imp != "" {
 		u.println(render.Hint("Impersonate sidecar is on: "+imp+" (proxy step skipped)", p, u.color, u.width)...)
 	} else if proxy == "" {
 		u.println(render.Hint("Format: socks5h://host:port or http://user:pass@host:port", p, u.color, u.width)...)
 		u.println(render.Hint("You can see what you type here. Press Enter for no proxy.", p, u.color, u.width)...)
 		proxy = strings.TrimSpace(u.readVisible("     Proxy: "))
+		if proxy == "" {
+			proxy = "off"
+		} else if proxy != "off" {
+			explicitProxy = true
+		}
 	}
 	if proxy != "" && proxy != "off" && !transport.ValidProxy(proxy) {
 		u.println(render.Bad("Bad proxy address: "+transport.MaskProxy(proxy), p, u.color, u.width)...)
 		u.println(render.Hint("Use socks5h://host:port or http://host:port, then run setup again.", p, u.color, u.width)...)
 		return fmt.Errorf("bad proxy address. Use socks5h://127.0.0.1:1080 or http://host:port")
 	}
-	if proxy != "" {
+	if explicitProxy {
 		transport.SaveProxy(proxy)
 		u.println(render.OK("Proxy set: "+transport.MaskProxy(proxy), p, u.color))
-	} else if imp == "" {
+	} else if proxy == "off" {
+		transport.SaveProxy("off")
+		os.Setenv("CLAUDE_PROXY", "off")
 		u.println(render.OK("No proxy.", p, u.color))
 	}
 	warpMode, warpEndpoint := transport.ResolveWarp()
@@ -479,6 +494,45 @@ func setupWithIO(account, proxy string, u *setupIO) error {
 		transport.SaveWarp(warpMode, "")
 		os.Setenv("CLAUDE_WARP", warpMode)
 		u.println(render.OK("WARP: "+transport.WarpStatus(), p, u.color))
+		if warpMode != transport.WarpOff {
+			// WARP chosen with no explicit proxy: a stale saved
+			// proxy must not defeat it during validation.
+			transport.SaveProxy("off")
+			os.Setenv("CLAUDE_PROXY", "off")
+			proxy = "off"
+			if !transport.WarpProxyReachable(warpEndpoint) {
+				u.println(render.Bad("WARP proxy not reachable: "+transport.MaskProxy(warpEndpoint), p, u.color, u.width)...)
+				u.println(render.Hint("warp-cli proxy mode uses socks5h://127.0.0.1:40000; wireproxy often socks5h://127.0.0.1:1081.", p, u.color, u.width)...)
+				entered := strings.TrimSpace(u.readVisible(fmt.Sprintf("     WARP proxy [%s]: ", warpEndpoint)))
+				if entered != "" {
+					if !transport.ValidProxy(entered) {
+						u.println(render.Bad("Bad WARP proxy address: "+transport.MaskProxy(entered), p, u.color, u.width)...)
+						return fmt.Errorf("bad WARP proxy address. Use socks5h://127.0.0.1:1081")
+					}
+					warpEndpoint = entered
+					transport.SaveWarp(warpMode, warpEndpoint)
+					os.Setenv("CLAUDE_WARP_PROXY", warpEndpoint)
+					u.println(render.OK("WARP: "+transport.WarpStatus(), p, u.color))
+				}
+			}
+			if !transport.WarpProxyReachable(warpEndpoint) {
+				if warpMode == transport.WarpOn {
+					u.println(render.Bad("Nothing was saved: "+transport.WarpUnreachableError(warpEndpoint).Error(), p, u.color, u.width)...)
+					return transport.WarpUnreachableError(warpEndpoint)
+				}
+				u.println(render.Hint("WARP proxy still unreachable; validating direct first. If Cloudflare blocks, the WARP retry will fail until it is running.", p, u.color, u.width)...)
+			}
+			// The mode may have just changed in this prompt, after
+			// main already ensured sidecars with the old setting:
+			// ensure again so validation honors on/auto (warp
+			// sidecar for the auto retry, warp egress for on).
+			if _, note, stop := sidecar.EnsureWarp(warpMode, warpEndpoint); note != "" {
+				defer stop()
+				u.println(render.Hint(note, p, u.color, u.width)...)
+			} else {
+				defer stop()
+			}
+		}
 	} else {
 		u.println(render.Hint("Proxy set, so WARP is not used (proxy wins).", p, u.color, u.width)...)
 	}

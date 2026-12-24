@@ -14,6 +14,7 @@ import (
 
 	"claude/internal/accounts"
 	"claude/internal/config"
+	"claude/internal/redact"
 	"claude/internal/transport"
 )
 
@@ -87,7 +88,7 @@ func summaryPrompt() string {
 // present, in order, with non-empty content. Returns the capped
 // summary, or "" when invalid (caller falls back deterministically).
 func validateSemanticSummary(text string) string {
-	text = strings.TrimSpace(stripToolProtocol(text))
+	text = strings.TrimSpace(redact.Text(stripToolProtocol(text)))
 	if runeLen(text) < 40 {
 		return ""
 	}
@@ -180,8 +181,27 @@ var (
 )
 
 func looksSecret(s string) bool {
+	if redact.LooksSecret(s) {
+		return true
+	}
 	lower := strings.ToLower(s)
 	for _, m := range secretMarkers {
+		if strings.Contains(lower, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// dropWholeLine reports lines whose value cannot be made safe by
+// redacting one assignment (cookie/authorization headers carry
+// several credentials, some with names we do not know).
+func dropWholeLine(s string) bool {
+	lower := strings.ToLower(s)
+	for _, m := range []string{
+		"cookie:", "cookie =", "set-cookie", "sessionkey",
+		"cf_clearance", "authorization:",
+	} {
 		if strings.Contains(lower, m) {
 			return true
 		}
@@ -199,7 +219,11 @@ func extractAnchors(prior []Turn) []string {
 	total := 0
 	add := func(text string) {
 		text = strings.TrimSpace(text)
-		if text == "" || looksSecret(text) ||
+		if dropWholeLine(text) {
+			return
+		}
+		text = redact.Text(text)
+		if text == "" || looksSecret(text) && !strings.Contains(text, redact.Marker) ||
 			strings.Contains(text, toolCallOpen) ||
 			strings.Contains(text, toolCallClose) {
 			return
@@ -438,16 +462,18 @@ func keywordsOf(text string) []string {
 	return out
 }
 
-// sanitizeForMemory strips tool protocol and secret-bearing lines so
-// neither is ever indexed or injected.
+// sanitizeForMemory strips tool protocol and credentials so
+// neither is ever indexed or injected. Cookie/authorization lines
+// are dropped whole; other credential-shaped values are redacted
+// in place so the surrounding context survives (I1).
 func sanitizeForMemory(text string) string {
 	text = stripToolProtocol(text)
 	var lines []string
 	for _, line := range strings.Split(text, "\n") {
-		if looksSecret(line) {
+		if dropWholeLine(line) {
 			continue
 		}
-		lines = append(lines, line)
+		lines = append(lines, redact.Text(line))
 	}
 	return strings.TrimSpace(strings.Join(lines, "\n"))
 }

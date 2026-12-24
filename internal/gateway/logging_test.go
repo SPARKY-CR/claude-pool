@@ -168,7 +168,7 @@ func TestAuxiliaryReuseAndSessionProtection(t *testing.T) {
 // Claude may never have created the chat; continuing it 404s.
 func TestFailedInlineConversationNotReusedAfter429(t *testing.T) {
 	setupHome(t, "a1", "a2")
-	fr := &fakeRunner{limited: map[string]bool{"a1": true}, reply: "ok"}
+	fr := &fakeRunner{limited: map[string]bool{"a1": true}, reply: "ok", retryAfter: "0"}
 	srv, logs := logServer(fr)
 
 	postSession(t, srv, "s1", `{"messages":[{"role":"user","content":"hi"}]}`)
@@ -326,10 +326,10 @@ func TestRateLimitResetSources(t *testing.T) {
 		t.Fatalf("source not logged:\n%s", logs.String())
 	}
 
-	// No Retry-After: a burst limit. The account is NOT marked
+	// Retry-After 0: a burst limit. The account is NOT marked
 	// limited (that was the stale-mark bug); failover only.
 	setupHome(t, "a1", "a2")
-	fr2 := &fakeRunner{limited: map[string]bool{"a1": true}, reply: "ok", resetTime: -1}
+	fr2 := &fakeRunner{limited: map[string]bool{"a1": true}, reply: "ok", resetTime: -1, retryAfter: "0"}
 	srv2, logs2 := logServer(fr2)
 	postSession(t, srv2, "s1", `{"messages":[{"role":"user","content":"hi"}]}`)
 	if src := config.Get("limited_source_a1"); src != "" {

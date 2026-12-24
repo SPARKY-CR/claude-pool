@@ -427,6 +427,14 @@ func (s *Server) matchSessionLocked(req gwRequest) sessionMatch {
 		cur = append(cur, ht{turnHash(t), legacyTurnHash(t)})
 		curIdx = append(curIdx, i)
 	}
+	// N10: hash->positions index so alignment is near-linear.
+	posByHash := map[string][]int{}
+	for j, h := range cur {
+		posByHash[h.canon] = append(posByHash[h.canon], j)
+		if h.legacy != h.canon {
+			posByHash[h.legacy] = append(posByHash[h.legacy], j)
+		}
+	}
 	best := sessionMatch{reason: "history_rewritten"}
 	for _, sess := range candidates {
 		if sess == nil || sess.ConvID == "" || len(sess.TurnHashes) == 0 {
@@ -435,10 +443,11 @@ func (s *Server) matchSessionLocked(req gwRequest) sessionMatch {
 		// Greedy subsequence alignment of stored hashes in current.
 		matched, lastPos := 0, -1
 		pos := 0
-		for _, sh := range sess.TurnHashes {
+		tailMatched := false
+		for hi, sh := range sess.TurnHashes {
 			found := -1
-			for j := pos; j < len(cur); j++ {
-				if cur[j].canon == sh || cur[j].legacy == sh {
+			for _, j := range posByHash[sh] {
+				if j >= pos {
 					found = j
 					break
 				}
@@ -447,6 +456,9 @@ func (s *Server) matchSessionLocked(req gwRequest) sessionMatch {
 				matched++
 				lastPos = found
 				pos = found + 1
+				if hi == len(sess.TurnHashes)-1 {
+					tailMatched = true
+				}
 			}
 		}
 		if matched == 0 {
@@ -455,6 +467,11 @@ func (s *Server) matchSessionLocked(req gwRequest) sessionMatch {
 		// Require most of the stored history to survive; a
 		// genuinely different conversation must fork.
 		if matched*5 < len(sess.TurnHashes)*4 {
+			continue
+		}
+		// N3: an undone/edited tail must fork, not append the
+		// edited turn onto the retracted branch.
+		if !tailMatched {
 			continue
 		}
 		deltaStart := len(req.Turns)
@@ -546,7 +563,7 @@ func (s *Server) storeSessionLocked(req gwRequest, account, convID string, res R
 	}
 	convs := map[string]string{}
 	parents := map[string]string{}
-	if prev := s.sessions[key]; prev != nil && !rotated {
+	if prev := s.sessions[key]; prev != nil && !rotated && preserveKey != "" {
 		for a, c := range prev.Convs {
 			convs[a] = c
 		}
@@ -558,6 +575,16 @@ func (s *Server) storeSessionLocked(req gwRequest, account, convID string, res R
 			if prev.ParentUUID != "" && parents[prev.Account] == "" {
 				parents[prev.Account] = prev.ParentUUID
 			}
+		}
+	}
+	if preserveKey == "" {
+		// Fork/new branch under a reused key: drop the old
+		// branch's rotation memory so it is never retrieved
+		// into this conversation (N8).
+		if _, ok := s.memory[hashOf(key)]; ok {
+			delete(s.memory, hashOf(key))
+			s.markDirtyLocked(&s.dirtyMemory, hashOf(key))
+			s.saveMemoryLocked()
 		}
 	}
 	convs[account] = convID
@@ -653,6 +680,8 @@ func (s *Server) forgetConv(account, conv string) {
 			}
 			if currentConv {
 				cp.ParentUUID = ""
+				cp.ConvID = ""
+				cp.Account = ""
 			}
 			s.sessions[key] = cp
 			s.markDirtyLocked(&s.dirtySessions, key)

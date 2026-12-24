@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -213,6 +214,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	// Unauthenticated callers get status only (audit L1); account
 	// names/health require the API key.
 	got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if got == "" {
+		got = r.Header.Get("x-api-key")
+	}
 	if s.APIKey == "" || subtle.ConstantTimeCompare([]byte(got), []byte(s.APIKey)) != 1 {
 		writeJSON(w, code, map[string]any{"status": status})
 		return
@@ -222,5 +226,106 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"sidecar":        sidecar,
 		"accounts":       len(transport.ListAccounts()),
 		"account_health": s.accountHealthSummary(),
+	})
+}
+
+// --- Host check (DNS rebinding) + bind validation ---
+
+// IsLoopbackHost reports whether host (name or IP, no port) is a
+// loopback destination: localhost, *.localhost, or a loopback IP.
+func IsLoopbackHost(host string) bool {
+	host = strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// AllowRemoteFromEnv reports the explicit non-loopback opt-in.
+func AllowRemoteFromEnv() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("CLAUDE_ALLOW_REMOTE"))) {
+	case "1", "on", "true", "yes":
+		return true
+	}
+	return false
+}
+
+// ValidateBindHost refuses a non-loopback bind unless the user
+// explicitly opted in (--allow-remote / CLAUDE_ALLOW_REMOTE=1):
+// the gateway speaks plain HTTP and holds pooled accounts, so
+// exposing it must never be a typo (L2).
+func ValidateBindHost(host string, allowRemote bool) error {
+	if host == "" || IsLoopbackHost(host) {
+		return nil
+	}
+	if allowRemote {
+		return nil
+	}
+	return &bindError{host: host}
+}
+
+type bindError struct{ host string }
+
+func (e *bindError) Error() string {
+	return "refusing to bind non-loopback host " + e.host +
+		" over plain HTTP; pass --allow-remote (or CLAUDE_ALLOW_REMOTE=1) " +
+		"only behind a TLS reverse proxy or SSH tunnel"
+}
+
+func allowedHostsFromEnv() []string {
+	var out []string
+	for _, h := range strings.Split(os.Getenv("CLAUDE_ALLOWED_HOSTS"), ",") {
+		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// hostAllowed decides the Host-header check. Loopback hosts always
+// pass; an explicit allowlist (field or CLAUDE_ALLOWED_HOSTS) adds
+// names (reverse-proxy hostnames); a specific non-loopback bind
+// host passes itself; a wildcard remote bind passes any Host only
+// when no allowlist is configured (the API key is then the gate,
+// and the startup warning says so).
+func hostAllowed(hostHeader, bindHost string, allowRemote bool, allowed []string) bool {
+	host := hostHeader
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	if host == "" || IsLoopbackHost(host) {
+		return true
+	}
+	for _, a := range allowed {
+		if host == strings.ToLower(strings.Trim(a, "[]")) {
+			return true
+		}
+	}
+	if bindHost != "" && host == strings.ToLower(strings.Trim(bindHost, "[]")) {
+		return true
+	}
+	if allowRemote && len(allowed) == 0 &&
+		(bindHost == "0.0.0.0" || bindHost == "::" || bindHost == "") {
+		return true
+	}
+	return false
+}
+
+func (s *Server) withHostCheck(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		allowed := append(append([]string{}, s.AllowedHosts...),
+			allowedHostsFromEnv()...)
+		// No bind known and no allowlist: Handler embedded by a
+		// test/other server; that server owns Host validation.
+		if s.BindHost != "" || len(allowed) > 0 {
+			if !hostAllowed(r.Host, s.BindHost, s.AllowRemote, allowed) {
+				writeAPIError(w, r, 403, "forbidden",
+					"Host not allowed. Use 127.0.0.1/localhost, or set CLAUDE_ALLOWED_HOSTS.")
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
 	})
 }

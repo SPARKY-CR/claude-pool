@@ -55,6 +55,7 @@ func ResolveImpersonateToken() string {
 	if v := os.Getenv("CLAUDE_IMPERSONATE_TOKEN"); v != "" {
 		return v
 	}
+	config.TightenPrivate(ImpersonateTokenPath())
 	b, err := os.ReadFile(ImpersonateTokenPath())
 	if err != nil {
 		return ""

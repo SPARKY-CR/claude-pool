@@ -278,13 +278,13 @@ func TestParseUsageScalePerResponse(t *testing.T) {
 	if len(w) != 2 || w[0].Percent != 1.0 || w[1].Percent != 1.5 {
 		t.Fatalf("percent scale: %+v", w)
 	}
-	// Fraction scale (all <= 1): 1.0 is a full window.
+	// All windows <= 1 percent: 1.0 is 1%, not a full window.
 	w = ParseUsage(map[string]any{
-		"five_hour": map[string]any{"utilization": 0.42},
+		"five_hour": map[string]any{"utilization": 42.0},
 		"seven_day": map[string]any{"utilization": 1.0},
 	})
-	if len(w) != 2 || w[0].Percent != 42 || w[1].Percent != 100 {
-		t.Fatalf("fraction scale: %+v", w)
+	if len(w) != 2 || w[0].Percent != 42 || w[1].Percent != 1.0 {
+		t.Fatalf("small percent scale: %+v", w)
 	}
 	// Percent scale with a small window: 0.5 means 0.5%.
 	w = ParseUsage(map[string]any{

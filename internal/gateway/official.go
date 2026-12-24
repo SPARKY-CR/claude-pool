@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -51,9 +52,33 @@ func (s *Server) officialBase() string {
 		return strings.TrimSuffix(s.OfficialBase, "/")
 	}
 	if v := os.Getenv("ANTHROPIC_BASE_URL"); v != "" {
-		return strings.TrimSuffix(v, "/")
+		return strings.TrimSuffix(strings.TrimSpace(v), "/")
 	}
 	return "https://api.anthropic.com"
+}
+
+// validateOfficialBase is the ANTHROPIC_BASE_URL allowlist: https
+// to any host (official API or a user-chosen gateway), http only
+// to loopback (local proxy/tests), never userinfo/query/fragment.
+// The API key must never travel in plaintext or to a URL tricked
+// up with embedded credentials.
+func validateOfficialBase(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("official fallback: bad ANTHROPIC_BASE_URL")
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("official fallback: ANTHROPIC_BASE_URL must not carry credentials, query or fragment")
+	}
+	switch u.Scheme {
+	case "https":
+		return nil
+	case "http":
+		if IsLoopbackHost(u.Hostname()) {
+			return nil
+		}
+	}
+	return fmt.Errorf("official fallback: ANTHROPIC_BASE_URL must be https (http only to loopback)")
 }
 
 // officialCall sends the request to the official Anthropic Messages API
@@ -91,6 +116,9 @@ func (s *Server) officialCall(ctx context.Context, req gwRequest) (Result, error
 		}
 		payload["tools"] = tools
 	}
+	if err := validateOfficialBase(s.officialBase()); err != nil {
+		return Result{}, err
+	}
 	body, _ := json.Marshal(payload)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		s.officialBase()+"/v1/messages", bytes.NewReader(body))
@@ -101,10 +129,44 @@ func (s *Server) officialCall(ctx context.Context, req gwRequest) (Result, error
 	httpReq.Header.Set("x-api-key", key)
 	httpReq.Header.Set("anthropic-version", "2023-06-01")
 	client := s.OfficialHTTP
+	if client != nil && client.CheckRedirect == nil {
+		// Copy: never mutate the caller's client. Redirects must
+		// stay on the same https host so x-api-key cannot be
+		// bounced to a third party.
+		copied := *client
+		base := s.officialBase()
+		copied.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return fmt.Errorf("official fallback: too many redirects")
+			}
+			if err := validateOfficialBase(req.URL.Scheme + "://" + req.URL.Host); err != nil {
+				return err
+			}
+			if bu, err := url.Parse(base); err == nil &&
+				!strings.EqualFold(req.URL.Host, bu.Host) {
+				return fmt.Errorf("official fallback: cross-host redirect refused")
+			}
+			return nil
+		}
+		client = &copied
+	}
 	if client == nil {
 		// No client Timeout: the completion context (upstream
 		// timeout + client disconnect) bounds this call.
-		client = &http.Client{Transport: &http.Transport{ForceAttemptHTTP2: true, DialContext: netutil.DialContext}}
+		base := s.officialBase()
+		client = &http.Client{
+			Transport: &http.Transport{ForceAttemptHTTP2: true, DialContext: netutil.DialContext},
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 3 {
+					return fmt.Errorf("official fallback: too many redirects")
+				}
+				if bu, err := url.Parse(base); err == nil &&
+					!strings.EqualFold(req.URL.Host, bu.Host) {
+					return fmt.Errorf("official fallback: cross-host redirect refused")
+				}
+				return nil
+			},
+		}
 	}
 	resp, err := client.Do(httpReq)
 	if err != nil {

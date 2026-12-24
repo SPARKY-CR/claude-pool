@@ -204,3 +204,40 @@ func (s *Server) handleLimits(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, limits.BuildReport(records, spacing))
 }
+
+type usageEntry struct {
+	windows []transport.UsageWindow
+	at      time.Time
+	pending bool
+}
+
+// cachedUsage never blocks the response path (N9): returns the
+// last known windows and refreshes in the background when stale.
+func (s *Server) cachedUsage(account string) []transport.UsageWindow {
+	s.usageMu.Lock()
+	if s.usageCache == nil {
+		s.usageCache = map[string]usageEntry{}
+	}
+	e := s.usageCache[account]
+	if time.Since(e.at) > 60*time.Second && !e.pending {
+		e.pending = true
+		s.usageCache[account] = e
+		go func() {
+			ctx, cancel := s.withShortTimeout(context.Background())
+			defer cancel()
+			w, err := s.Runner.Usage(ctx, account)
+			s.usageMu.Lock()
+			defer s.usageMu.Unlock()
+			cur := s.usageCache[account]
+			cur.pending = false
+			if err == nil {
+				cur.windows, cur.at = w, time.Now()
+			} else {
+				cur.at = time.Now() // negative cache
+			}
+			s.usageCache[account] = cur
+		}()
+	}
+	s.usageMu.Unlock()
+	return e.windows
+}

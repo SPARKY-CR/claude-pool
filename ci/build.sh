@@ -10,6 +10,35 @@ if [ "$VERSION" = "auto" ]; then
   VERSION="$(bash ci/next-version.sh)"
 fi
 echo "version: $VERSION"
+
+# Security/quality checks live here, not in the workflow (the
+# workflow is a thin wrapper and cannot be pushed by every
+# maintainer tool). They run in CI (CI=true) or on demand with
+# RUN_CHECKS=1; a plain local release build stays fast/offline.
+if [ "${CI:-}" = "true" ] || [ "${RUN_CHECKS:-}" = "1" ]; then
+  echo "checks: vet + race + govulncheck + python/shell tests"
+  go vet ./...
+  if command -v cc >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1; then
+    CGO_ENABLED=1 go test -race ./internal/gateway/ ./internal/config/ \
+      ./internal/accounts/ ./internal/agent/ ./internal/commands/
+  elif [ "${CI:-}" = "true" ]; then
+    echo "race tests need a C compiler in CI" >&2; exit 1
+  else
+    echo "note: no C compiler; race tests skipped locally"
+  fi
+  # Pinned scanner version (bump deliberately, like action SHAs).
+  if command -v govulncheck >/dev/null 2>&1; then
+    govulncheck ./...
+  else
+    go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+  fi
+  python3 -m py_compile impersonate_proxy.py sync_hermes_models.py
+  python3 -m unittest test_impersonate_proxy test_sync_hermes_models
+  bash -n install.sh claude-gateway-watchdog.sh
+  bash ci/test-next-version.sh
+  bash ci/test-install.sh
+  bash ci/test-watchdog.sh
+fi
 OUT="${OUT:-dist}"
 mkdir -p "$OUT"
 
@@ -45,12 +74,16 @@ for target in "${TARGETS[@]}"; do
   rm -rf "$stage"
 done
 
-# checksums for every archive
+# The installer itself is a release asset so `claude update` can
+# checksum-verify it before executing (M1), not just the archive.
+cp install.sh "$OUT/install.sh"
+
+# checksums for every archive + the installer
 cd "$OUT"
 if command -v sha256sum >/dev/null 2>&1; then
-  sha256sum claude-pool-* > SHA256SUMS.txt
+  sha256sum claude-pool-* install.sh > SHA256SUMS.txt
 else
-  shasum -a 256 claude-pool-* > SHA256SUMS.txt
+  shasum -a 256 claude-pool-* install.sh > SHA256SUMS.txt
 fi
 echo "done: $OUT"
 ls -lh

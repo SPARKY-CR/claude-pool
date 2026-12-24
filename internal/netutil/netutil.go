@@ -4,7 +4,10 @@
 // $PREFIX/etc/resolv.conf. System dialing is tried first; only a
 // DNS failure retries through nameservers from resolv.conf files
 // ($PREFIX/etc/resolv.conf, then /etc/resolv.conf), falling back
-// to public resolvers when no file yields one.
+// to public resolvers when no file yields one. Public fallback
+// means DNS queries for claude.ai may go to 8.8.8.8/1.1.1.1 when
+// system DNS is broken; set CLAUDE_PUBLIC_DNS=off to forbid that
+// (queries then only use configured nameservers).
 package netutil
 
 import (
@@ -24,9 +27,15 @@ func Nameservers() []string {
 	var out []string
 	seen := map[string]bool{}
 	add := func(s string) {
-		if s != "" && net.ParseIP(s) != nil && !seen[s] {
-			seen[s] = true
-			out = append(out, s)
+		// Canonical form dedupes 8.8.8.8 vs 008.008.008.008
+		// spellings; cap the list so a hostile resolv.conf
+		// cannot make every lookup try dozens of servers.
+		if ip := net.ParseIP(s); ip != nil && len(out) < 4 {
+			canon := ip.String()
+			if !seen[canon] {
+				seen[canon] = true
+				out = append(out, canon)
+			}
 		}
 	}
 	var files []string
@@ -49,10 +58,20 @@ func Nameservers() []string {
 			break
 		}
 	}
-	for _, s := range publicDNS {
-		add(s)
+	if publicDNSEnabled() {
+		for _, s := range publicDNS {
+			add(s)
+		}
 	}
 	return out
+}
+
+func publicDNSEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("CLAUDE_PUBLIC_DNS"))) {
+	case "off", "0", "false", "no":
+		return false
+	}
+	return true
 }
 
 // Resolver returns a pure-Go resolver dialing the nameservers above.
@@ -61,14 +80,32 @@ func Resolver() *net.Resolver {
 	return &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			// Only DNS transports, matching address family, and
+			// the port the resolver asked for (usually 53).
+			port := "53"
+			if _, p, err := net.SplitHostPort(address); err == nil && p != "" {
+				port = p
+			}
 			var lastErr error
 			d := net.Dialer{Timeout: 5 * time.Second}
 			for _, s := range servers {
-				conn, err := d.DialContext(ctx, network, net.JoinHostPort(s, "53"))
+				ip := net.ParseIP(s)
+				is6 := ip != nil && ip.To4() == nil
+				if strings.HasSuffix(network, "4") && is6 ||
+					strings.HasSuffix(network, "6") && !is6 {
+					continue
+				}
+				conn, err := d.DialContext(ctx, network, net.JoinHostPort(s, port))
 				if err == nil {
 					return conn, nil
 				}
 				lastErr = err
+				if ctx.Err() != nil {
+					break
+				}
+			}
+			if lastErr == nil {
+				lastErr = &net.DNSError{Err: "no nameserver for network " + network, IsTemporary: true}
 			}
 			return nil, lastErr
 		},
@@ -85,7 +122,13 @@ func isDNSError(err error) bool {
 func DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	d := net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	conn, err := d.DialContext(ctx, network, addr)
-	if err == nil || !isDNSError(err) {
+	if err == nil || !isDNSError(err) || ctx.Err() != nil {
+		return conn, err
+	}
+	// IP literals never need DNS; a failure there is not a DNS
+	// failure and must not trigger fallback queries.
+	if host, _, herr := net.SplitHostPort(addr); herr == nil &&
+		net.ParseIP(strings.Trim(host, "[]")) != nil {
 		return conn, err
 	}
 	d2 := net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second, Resolver: Resolver()}

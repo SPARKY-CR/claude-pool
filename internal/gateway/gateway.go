@@ -112,6 +112,16 @@ type Server struct {
 	// disables). See rotation.go.
 	RotationThreshold int
 
+	// BindHost is the address Serve bound ("" in tests embedding
+	// Handler directly: no Host check, the embedder owns it).
+	// When set, requests whose Host header is not loopback (or
+	// explicitly allowed) are refused: DNS-rebinding defence
+	// (L1). AllowRemote records the explicit --allow-remote /
+	// CLAUDE_ALLOW_REMOTE opt-in for a non-loopback bind (L2).
+	BindHost     string
+	AllowRemote  bool
+	AllowedHosts []string
+
 	// Impersonate is the sidecar base URL for the deep health
 	// check ("" = resolve from env/config, "off" = no sidecar).
 	Impersonate string
@@ -166,7 +176,7 @@ type Server struct {
 	deletedAux     map[string]map[string]bool
 	deletedOrphans map[string]map[string]bool
 	// ProjectMode overrides Claude Projects mode (nil = env/config,
-	// default on). projectCache maps account|headerHash -> project.
+	// default off). projectCache maps account|headerHash -> project.
 	ProjectMode  *bool
 	projectCache map[string]projectCacheEntry
 	// projectFlight single-flights ensureProject per
@@ -176,9 +186,12 @@ type Server struct {
 	// HealthProbe overrides read-only account validation (tests);
 	// nil uses health.RealProbe through Proxy. healthCache is the
 	// last check picture served by deep /health without network.
-	HealthProbe health.Probe
-	healthMu    sync.Mutex
-	healthCache []health.Result
+	HealthProbe  health.Probe
+	healthMu     sync.Mutex
+	healthCache  []health.Result
+	usageMu      sync.Mutex
+	usageCache   map[string]usageEntry
+	modelsFailAt time.Time
 }
 
 func New(apiKey, proxy string) *Server {
@@ -201,6 +214,7 @@ func KeyPath() string { return filepath.Join(config.Home(), ".claude_api_key") }
 // LoadOrCreateKey returns the stored local API key, generating and
 // saving one (chmod 600) on first use.
 func LoadOrCreateKey() (string, bool, error) {
+	config.TightenPrivate(KeyPath())
 	if b, err := os.ReadFile(KeyPath()); err == nil {
 		if k := strings.TrimSpace(string(b)); k != "" {
 			return k, false, nil
@@ -227,7 +241,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/v1/limits", s.auth(s.handleLimits))
 	mux.HandleFunc("/v1/accounts", s.auth(s.handleAccounts))
 	mux.HandleFunc("/health", s.handleHealth)
-	return s.withRequestLog(mux)
+	return s.withRequestLog(s.withHostCheck(mux))
 }
 
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
@@ -383,6 +397,7 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 	// retry on its key (one lock held at a time, bounded).
 	lockKey := sessionStoreKey(req)
 	var unlock func()
+	var lockedMatch sessionMatch
 	for attempt := 0; ; attempt++ {
 		s.mu.Lock()
 		if m := s.matchSessionLocked(req); m.key != "" {
@@ -397,6 +412,7 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 		s.mu.Lock()
 		m := s.matchSessionLocked(req)
 		s.mu.Unlock()
+		lockedMatch = m
 		if m.key == "" || m.key == lockKey || attempt >= 3 {
 			break
 		}
@@ -442,7 +458,12 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 	// this completion stable while other sessions store theirs)
 	// and resolve retrieval. No network calls under s.mu.
 	s.mu.Lock()
-	match := s.matchSessionLocked(req)
+	match := lockedMatch // N10: reuse, do not rescan
+	if match.sess != nil {
+		if cur := s.sessions[match.key]; cur != nil {
+			match.sess = cur
+		}
+	}
 	// Deep copy (Convs AND Parents/slices): sharing the stored
 	// Parents map raced with forgetConv's delete and could abort
 	// the process with a concurrent map read/write fatal.
@@ -797,7 +818,9 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 		projectUUID := ""
 		headless := false
 		headerChars := 0
-		if s.projectMode() && !aux && (strings.TrimSpace(req.System) != "" || len(req.Tools) > 0) {
+		if s.projectMode() && !aux && convID != "" && (strings.TrimSpace(req.System) != "" || len(req.Tools) > 0) {
+			headless = true // existing chat already holds header; no project API call (N2)
+		} else if s.projectMode() && !aux && (strings.TrimSpace(req.System) != "" || len(req.Tools) > 0) {
 			header, headerHash := projectHeader(req.System, req.Tools)
 			headerChars = runeLen(header)
 			uuid, seeded, perr := s.ensureProject(ctx, account, header, headerHash)
@@ -948,8 +971,7 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 			if runErr == nil || streamed || retry >= len(backoffs) ||
 				!errors.As(runErr, &te) || te.Status != 429 ||
 				!shortRateLimit(te) ||
-				(effectiveChars < 10000 &&
-					len(tried) < len(transport.ListAccounts()) && pool.Pick(tried) != "") {
+				(len(tried) < len(transport.ListAccounts()) && pool.Pick(tried) != "") {
 				// Small-context short 429: rotate immediately.
 				// Large-context: rotation sends an ~11k recap
 				// into the other account's burst bucket and
@@ -1010,7 +1032,7 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 				switch {
 				case te.Status == 429:
 					sawRateLimit = true
-					if shortRateLimit(te) {
+					if shortRateLimit(te) && te.RetryAfter != "" {
 						// Burst limit: fail over without marking
 						// the account limited (Retry-After 0/short
 						// is not an exhausted quota).
@@ -1116,11 +1138,7 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 		info.mode = mode
 		out = outcome{Result: res, Account: account, PromptSent: prompt, ContextTokens: estimateTokens(fullPrompt),
 			Rotated: rotate && !convGone && !aux}
-		uctx, cancel := s.withShortTimeout(ctx)
-		if windows, uerr := s.Runner.Usage(uctx, account); uerr == nil {
-			out.Usage = windows
-		}
-		cancel()
+		out.Usage = s.cachedUsage(account)
 		return out, nil
 	}
 }

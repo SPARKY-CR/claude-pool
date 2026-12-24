@@ -48,11 +48,17 @@ curl -fsSL https://raw.githubusercontent.com/SPARKY-CR/claude-pool/main/install.
 ```
 
 Detects your OS/architecture, downloads the latest release binary
-plus the sidecar, verifies the checksum, and installs to
+plus the sidecar, verifies the checksum (mandatory, fail-closed),
+and installs to
 `~/.local/bin` (Termux: `$PREFIX/bin`). To install into your own
 folder instead, set `INSTALL_DIR`, for example
 `INSTALL_DIR=$HOME/claude`; the installer then prints the exact run
-command for that folder. Then:
+command for that folder. Pin a release instead of latest with
+`CLAUDE_POOL_VERSION=vX.Y.Z` or
+`curl -fsSL .../install.sh | bash -s -- --version vX.Y.Z`.
+Checksums prove integrity, not provenance (no signing key; see
+SECURITY.md, including the attestation step and
+`CLAUDE_POOL_REQUIRE_ATTESTATION=1`). Then:
 
 ```sh
 claude setup    # add an account (sessionKey, hidden paste)
@@ -199,9 +205,14 @@ accounts is invisible to it.
 On first start a local API key is generated and saved to
 `~/.claude_api_key` (chmod 600) and printed once. Every request
 needs it (`Authorization: Bearer <key>` or `x-api-key: <key>`).
-Binding beyond localhost (`--host 0.0.0.0`) is possible but anyone
-with the key can spend your accounts; keep it local when you can.
-Use `--api-key <key>` to override the stored key.
+Binding beyond localhost is refused unless you explicitly pass
+`--allow-remote` (or `CLAUDE_ALLOW_REMOTE=1`): it is plain HTTP and
+anyone with the key can spend your accounts, so use a TLS reverse
+proxy or SSH tunnel. The `Host` header is checked (loopback by
+default; `CLAUDE_ALLOWED_HOSTS=host1,host2` for a proxy hostname).
+Use `--api-key <key>` to override the stored key. The key and the
+session cookies are plaintext chmod 600 files, not an OS keychain
+(see SECURITY.md).
 
 Endpoints:
 
@@ -240,13 +251,14 @@ Endpoints:
   `CLAUDE_ACCOUNT_HEALTH_INTERVAL_MINUTES`; `0`/`off` disables),
   logs status transitions only, and skips `invalid` accounts until
   they validate again.
-- `GET /health` — no auth, deep liveness for the watchdog:
-  `{"status":"ok","sidecar":"ok|off","accounts":N,
-  "account_health":{...}}` with HTTP 200 (per-account status
-  summary from the last check, no secrets, no network here),
-  or `{"status":"degraded","sidecar":"down","accounts":N,...}` with
-  HTTP 503 when the impersonate sidecar is configured but
-  unreachable (probed with a 2s timeout, no cookie sent).
+- `GET /health` — deep liveness for the watchdog. Without the
+  API key it returns status only (`{"status":"ok"}` / 503
+  `{"status":"degraded"}`); with the key (`Authorization: Bearer`
+  or `x-api-key`) it also returns
+  `{"sidecar":"ok|off|down","accounts":N,"account_health":{...}}`
+  (per-account status summary from the last check, no secrets, no
+  network here; a configured-but-unreachable sidecar is probed
+  with a 2s timeout, no cookie sent).
 
 Session affinity and quota saving: the gateway remembers which web
 conversation on which pooled account holds each agent conversation
@@ -288,8 +300,8 @@ any text streams (429, auth, network) is remembered as an orphan
 and reused for the next fresh conversation on that account, so
 failed attempts do not leave a new empty chat each time.
 
-Claude Projects mode (default on; `project_mode=off` in
-`~/.claude_cli.conf` or `CLAUDE_PROJECT_MODE=off` disables): one
+Claude Projects mode (default off; `project_mode=on` in
+`~/.claude_cli.conf` or `CLAUDE_PROJECT_MODE=on` enables): one
 fixed Claude Project (`agent-gateway`) per pooled account is the
 agent's home. The system+tools header, slimmed (short tool
 descriptions; schema examples/defaults/titles dropped, names,
@@ -472,7 +484,8 @@ in `~/.claude_cli.conf` (or `CLAUDE_OFFICIAL_FALLBACK=1`) and provide
 (401/403) on every account, the request is retried on the official
 Anthropic API with native tools. It never triggers on rate limits,
 the cookie is never sent anywhere, and official usage is billed
-separately by Anthropic.
+separately by Anthropic. `ANTHROPIC_BASE_URL` must be https
+(http only to loopback) and redirects stay on the same host.
 
 Connect Hermes (custom provider in `~/.hermes/config.yaml`):
 
@@ -546,7 +559,8 @@ sent to another machine. `--impersonate chrome154` (pinned; must match the gatew
 User-Agent version, the `chrome` alias shifts on library
 upgrades) on the
 sidecar picks the fingerprint; `IMPERSONATE_PROXY=socks5h://host:port`
-adds an upstream proxy for the sidecar's egress (the gateway's own
+(validated: known scheme, host and port, no path/query — an invalid
+value fails closed) adds an upstream proxy for the sidecar's egress (the gateway's own
 `--proxy` does not apply while the sidecar is on). Streaming (SSE)
 passes through chunked. Tests: `python3 -m unittest
 test_impersonate_proxy`.
@@ -601,8 +615,11 @@ exponential backoff (a degraded gateway whose sidecar is healthy
 again is restarted; a down sidecar is restarted first). Logs go to
 `logs/gateway.log` and `logs/sidecar.log` next to the script
 (chmod 600, copy-truncate rotation at 5 MiB, one old copy kept).
-One instance at a time (lock dir with stale-pid takeover); no
-systemd, no root, localhost only -- safe on a small sandbox. Run
+One instance at a time (lock dir with stale-pid takeover, pid
+ownership checked before any kill, symlinked log/pid paths
+refused); no systemd, no root, localhost only (a non-loopback
+`GATEWAY_HOST` needs `CLAUDE_ALLOW_REMOTE=1`) -- safe on a small
+sandbox. Run
 it as the same user that ran `setup` so HOME finds the accounts:
 
 ```sh
@@ -649,8 +666,8 @@ Gateway limits, honestly:
 
 ```sh
 go test ./...
-go test -race ./internal/gateway/ ./internal/config/ ./internal/accounts/
-python3 -m unittest test_impersonate_proxy
+RUN_CHECKS=1 bash ci/build.sh   # vet + race + govulncheck (pinned) + python/shell tests, then build
+python3 -m unittest test_impersonate_proxy test_sync_hermes_models
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o claude-amd64 ./cmd/claude
 GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o claude-arm64 ./cmd/claude
 ```

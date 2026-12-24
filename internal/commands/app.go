@@ -86,7 +86,8 @@ Multiline: end a line with \ to continue, or use /paste.
 Ctrl+C stops a reply; the app stays open.
 Setup:  claude setup (email read automatically; no name needed) [--proxy <url>] [--warp off|on|auto]
 Chat:   claude [--account main] [--proxy <url>] [--warp off|on|auto] [--style warm]
-Serve:  claude serve [--port 8787] [--impersonate http://127.0.0.1:8790] [--warp off|on|auto]
+Serve:  claude serve [--host 127.0.0.1] [--port 8787] [--allow-remote] [--impersonate http://127.0.0.1:8790] [--warp off|on|auto]
+        Non-loopback --host is refused unless --allow-remote (plain HTTP: use a TLS proxy/SSH tunnel).
 WARP:   --warp on    Always egress through local WARP proxy (socks5h://127.0.0.1:40000)
         --warp auto  Direct first; retry through WARP only after a Cloudflare block
         --warp off   Never use WARP (default). Choice is saved.
@@ -227,9 +228,9 @@ func (a *App) accountKey() string {
 // are plaintext in a 0600 file. That stops other local users, but
 // not anyone with access to this user account, an unencrypted
 // disk image, or a backup of the home folder.
-const cookieStorageNote = "Cookie storage: plaintext in a private (0600) file on this device. " +
-	"Anyone with access to this user account can use it; keep the device encrypted " +
-	"and use the encrypted backup (claude backup) to move accounts."
+const cookieStorageNote = "Cookie storage: plaintext in a private (0600) file on this device " +
+	"(not an OS keychain). Anyone with access to this user account can use it; " +
+	"keep the device encrypted and use the encrypted backup (claude backup) to move accounts."
 
 // fixCookiePerms tightens a too-open cookie file to 0600 and
 // reports what it did ("" when already private or not a file).
@@ -545,7 +546,7 @@ func setupWithIO(account, proxy string, u *setupIO) error {
 			}
 			warpMode = answer
 		}
-		transport.SaveWarp(warpMode, "")
+		config.LogSaveError("WARP setting", transport.SaveWarp(warpMode, ""))
 		os.Setenv("CLAUDE_WARP", warpMode)
 		u.println(render.OK("WARP: "+disp(transport.WarpStatus()), p, u.color))
 		if warpMode != transport.WarpOff {
@@ -564,7 +565,7 @@ func setupWithIO(account, proxy string, u *setupIO) error {
 						return fmt.Errorf("bad WARP proxy address. Use socks5h://127.0.0.1:1081")
 					}
 					warpEndpoint = entered
-					transport.SaveWarp(warpMode, warpEndpoint)
+					config.LogSaveError("WARP setting", transport.SaveWarp(warpMode, warpEndpoint))
 					os.Setenv("CLAUDE_WARP_PROXY", warpEndpoint)
 					u.println(render.OK("WARP: "+disp(transport.WarpStatus()), p, u.color))
 				}
@@ -1099,7 +1100,7 @@ func (a *App) printAllLimited(tried map[string]bool) {
 }
 
 // ---- project agent ----
-var mentionRe = regexp.MustCompile(`@([A-Za-z0-9_./-]+)`)
+var mentionRe = regexp.MustCompile(`@(~?[A-Za-z0-9_./-]+)`)
 
 func (a *App) projectContext(userText string) string {
 	var sb strings.Builder
@@ -1109,6 +1110,10 @@ func (a *App) projectContext(userText string) string {
 		content, err := agent.ReadFile(a.Root, m[1])
 		if err == nil {
 			sb.WriteString("\n\nFile " + m[1] + ":\n```\n" + content + "\n```")
+		} else if strings.Contains(err.Error(), "refused:") {
+			// Say so instead of silently dropping an @file the
+			// user asked for (sensitive/gitignored/outside).
+			sb.WriteString("\n\n[File " + m[1] + " not attached: " + err.Error() + "]")
 		}
 	}
 	return sb.String()
@@ -1455,29 +1460,62 @@ func (a *App) cmdExport(arg string) {
 	}
 	fmt.Println("Saved:", disp(path))
 }
+
+// readAttachFile reads a user-attached text file with the same
+// protections as @file mentions (L4): the symlink target is what
+// counts, not the innocent link name; gitignored files inside the
+// project are refused; only regular files up to 64 KiB.
+func readAttachFile(root, arg string) ([]byte, error) {
+	if agent.Sensitive(arg) {
+		return nil, fmt.Errorf("sensitive file refused")
+	}
+	path := expandHome(arg)
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return nil, err
+	}
+	if agent.Sensitive(resolved) {
+		return nil, fmt.Errorf("sensitive file refused (symlink target)")
+	}
+	if root != "" {
+		if rel, err := filepath.Rel(root, resolved); err == nil &&
+			!strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != ".." {
+			if agent.Gitignored(root, rel, false) {
+				return nil, fmt.Errorf("gitignored file refused (kept out of version control)")
+			}
+		}
+	}
+	fi, err := os.Stat(resolved)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("not a regular file")
+	}
+	if fi.Size() > 65536 {
+		return nil, fmt.Errorf("file too large (max 65536 bytes)")
+	}
+	b, err := os.ReadFile(resolved)
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range b {
+		if c == 0 {
+			return nil, fmt.Errorf("not a text file. Only text files can be attached")
+		}
+	}
+	return b, nil
+}
+
 func (a *App) cmdAttach(arg string) {
 	if arg == "" {
 		fmt.Println("Use: /attach <path to a text file>")
 		return
 	}
-	if agent.Sensitive(arg) {
-		fmt.Println("Error: sensitive file refused.")
-		return
-	}
-	b, err := os.ReadFile(expandHome(arg))
+	b, err := readAttachFile(a.Root, arg)
 	if err != nil {
 		fmt.Println("Error:", disp(err.Error()))
 		return
-	}
-	if len(b) > 65536 {
-		fmt.Println("Error: file too large (max 65536 bytes).")
-		return
-	}
-	for _, c := range b {
-		if c == 0 {
-			fmt.Println("Error: not a text file. Only text files can be attached.")
-			return
-		}
 	}
 	a.attachText = string(b)
 	a.attachName = filepath.Base(arg)

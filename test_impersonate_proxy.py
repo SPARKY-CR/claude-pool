@@ -378,3 +378,67 @@ class SidecarTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SecurityTest(unittest.TestCase):
+    def test_valid_proxy_allowlist(self):
+        for ok in ("", "socks5h://127.0.0.1:1080",
+                   "socks5://user:pass@proxy.example.com:1080",
+                   "http://proxy.example.com:8080",
+                   "https://proxy.example.com:443"):
+            self.assertTrue(sidecar.valid_proxy(ok), ok)
+        for bad in ("ftp://proxy.example.com:21",
+                    "socks5h://proxy.example.com",          # no port
+                    "socks5h://proxy.example.com:99999",    # bad port
+                    "socks5h://proxy.example.com:1080/path",
+                    "socks5h://proxy.example.com:1080?x=1",
+                    "://nonsense", "socks5h://:1080"):
+            self.assertFalse(sidecar.valid_proxy(bad), bad)
+        self.assertNotIn("pass", sidecar.mask_proxy(
+            "socks5://user:pass@proxy.example.com:1080"))
+
+    def test_forward_refuses_invalid_proxy(self):
+        session = FakeSession()
+        with unittest.mock.patch.dict(
+                os.environ, {"IMPERSONATE_PROXY": "ftp://evil.example.com:21"}):
+            with self.assertRaises(ValueError):
+                sidecar.forward(session, "GET", "https://claude.ai/api/x",
+                                {}, b"")
+        self.assertEqual(session.calls, [])
+
+    def test_host_check_refuses_rebinding(self):
+        session = FakeSession()
+        server = ThreadingHTTPServer(
+            ("127.0.0.1", 0), sidecar.make_handler("test-token", session))
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            req = urllib.request.Request(
+                "http://127.0.0.1:%d/health" % port,
+                headers={"Host": "evil.example.com"})
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.urlopen(req, timeout=5)
+            self.assertEqual(cm.exception.code, 403)
+            with urllib.request.urlopen(
+                    "http://127.0.0.1:%d/health" % port, timeout=5) as r:
+                self.assertEqual(json.load(r), {"ok": True})
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_token_file_perms_tightened(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "token")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("existing-token\n")
+            os.chmod(path, 0o644)
+            os.environ.pop("CLAUDE_IMPERSONATE_TOKEN", None)
+            self.assertEqual(sidecar.load_or_create_token(path),
+                             "existing-token")
+            self.assertEqual(oct(os.stat(path).st_mode & 0o777), "0o600")
+
+    def test_target_bad_port_refused(self):
+        self.assertFalse(sidecar.target_allowed("https://claude.ai:99999/"))
+        self.assertTrue(sidecar.target_allowed("https://claude.ai:443/api"))

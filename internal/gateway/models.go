@@ -122,6 +122,10 @@ func (s *Server) catalog(ctx context.Context, force bool) modelCatalog {
 			s.modelsMu.Unlock()
 			return c
 		}
+		if !force && !s.modelsFailAt.IsZero() && time.Since(s.modelsFailAt) < 45*time.Second {
+			s.modelsMu.Unlock()
+			return s.catalogFallback()
+		}
 		if s.modelsFetching != nil {
 			done := s.modelsFetching
 			s.modelsMu.Unlock()
@@ -141,6 +145,9 @@ func (s *Server) catalog(ctx context.Context, force bool) modelCatalog {
 		s.modelsMu.Lock()
 		if ok {
 			s.modelsCache = &cat
+			s.modelsFailAt = time.Time{}
+		} else {
+			s.modelsFailAt = time.Now()
 		}
 		s.modelsFetching = nil
 		close(done)

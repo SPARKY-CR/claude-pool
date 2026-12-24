@@ -428,6 +428,7 @@ func CookieHeader(session, clearance string) string {
 	return h
 }
 func ReadCookieFile(path string, explicit bool) (string, error) {
+	config.TightenPrivate(path)
 	b, err := os.ReadFile(path)
 	if err != nil {
 		if explicit {
@@ -1010,7 +1011,6 @@ func ParseUsage(data map[string]any) []UsageWindow {
 		reset string
 	}
 	var raws []raw
-	percentScale := false
 	for name, v := range data {
 		m, ok := v.(map[string]any)
 		if !ok {
@@ -1025,24 +1025,11 @@ func ParseUsage(data map[string]any) []UsageWindow {
 			reset, _ = m["reset_at"].(string)
 		}
 		raws = append(raws, raw{name, u, reset})
-		if u > 1 {
-			percentScale = true
-		}
 	}
-	// Decide the scale once per response, never per value (C-07):
-	// the old per-value rule (u <= 1 means fraction) mapped a
-	// percent-scale 1.0 (1%) to 100% while 1.5 stayed 1.5% --
-	// non-monotonic, and 100% benches the account. If any window
-	// is above 1 the response is percent-scale (0..100) and every
-	// window is read that way; if all are <= 1 it is fraction
-	// scale (0..1, as the message_limit windows send) and every
-	// window is scaled up. Either way ordering is preserved.
+	// /usage sends percent 0..100; 1.0 is 1%, never 100% (C-07).
 	var out []UsageWindow
 	for _, r := range raws {
 		pct := r.u
-		if !percentScale {
-			pct = r.u * 100
-		}
 		if pct < 0 {
 			pct = 0
 		}

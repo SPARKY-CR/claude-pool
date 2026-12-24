@@ -28,6 +28,8 @@ func main() {
 			setup = true
 		case "serve", "--serve":
 			serve = true
+		case "--allow-remote":
+			os.Setenv("CLAUDE_ALLOW_REMOTE", "1")
 		case "--host":
 			if i+1 < len(args) {
 				i++
@@ -124,7 +126,9 @@ func main() {
 		if warpProxy != "" {
 			os.Setenv("CLAUDE_WARP_PROXY", warpProxy)
 		}
-		transport.SaveWarp(warp, warpProxy)
+		if err := transport.SaveWarp(warp, warpProxy); err != nil {
+			fmt.Fprintln(os.Stderr, "warning: could not save WARP setting:", err)
+		}
 	} else if warpProxy != "" {
 		if !transport.ValidProxy(warpProxy) {
 			fmt.Fprintln(os.Stderr, "Error: bad --warp-proxy address. Use socks5h://127.0.0.1:40000.")

@@ -244,3 +244,20 @@ func GatewayLogMaxBytes() int64 {
 	}
 	return 5 << 20
 }
+
+// TightenPrivate chmods an existing private file to 0600 when it
+// is group/world-accessible (L3). Secrets live in plaintext 0600
+// files, not an OS keychain, so a file loosened by an editor,
+// backup restore or umask must not stay readable by other local
+// users. Best-effort: returns true when it tightened. Symlinks are
+// followed to the real secret file; non-regular files are left.
+func TightenPrivate(path string) bool {
+	fi, err := os.Stat(path)
+	if err != nil || !fi.Mode().IsRegular() {
+		return false
+	}
+	if fi.Mode().Perm()&0o077 == 0 {
+		return false
+	}
+	return os.Chmod(path, 0o600) == nil
+}

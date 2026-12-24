@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"claude/internal/config"
+	"claude/internal/redact"
 	"claude/internal/transport"
 )
 
@@ -115,6 +116,7 @@ var (
 // one-line safe. Error text from the transport is already generic;
 // this is belt and braces for unexpected errors.
 func sanitizeLogMsg(msg string) string {
+	msg = redact.Text(msg)
 	msg = uuidLikeRe.ReplaceAllString(msg, "*")
 	msg = longTokenRe.ReplaceAllString(msg, "*")
 	msg = strings.Map(func(r rune) rune {

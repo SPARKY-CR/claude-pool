@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"claude/internal/redact"
 )
 
 var sensitiveNames = map[string]bool{
@@ -120,7 +122,14 @@ func SanitizeDisplay(s string) string {
 		case r >= 0x80 && r <= 0x9f:
 			fmt.Fprintf(&b, `\u%04x`, r)
 		case r >= 0x202a && r <= 0x202e || r >= 0x2066 && r <= 0x2069 ||
-			r == 0x200e || r == 0x200f || r == 0xfeff:
+			r == 0x200e || r == 0x200f || r == 0xfeff ||
+			// Line/paragraph separators and zero-width/invisible
+			// format characters can hide or reflow approved text
+			// (M2). ZWNJ (200c) and ZWJ (200d) stay: Persian text
+			// and emoji sequences need them and they cannot hide
+			// a whole token the way ZWSP/word-joiner can.
+			r == 0x2028 || r == 0x2029 || r == 0x200b ||
+			r == 0x2060 || r == 0x180e || r == 0x00ad || r == 0x061c:
 			fmt.Fprintf(&b, `\u%04x`, r)
 		case r == utf8.RuneError:
 			b.WriteString(`\ufffd`)
@@ -149,7 +158,7 @@ func Tree(root string, maxEntries int) string {
 			case ".git", "node_modules", "vendor", "__pycache__", ".idea":
 				return filepath.SkipDir
 			}
-			if Sensitive(rel) {
+			if Sensitive(rel) || Gitignored(root, rel, true) {
 				return filepath.SkipDir
 			}
 			lines = append(lines, rel+"/")
@@ -158,9 +167,18 @@ func Tree(root string, maxEntries int) string {
 			}
 			return nil
 		}
-		if !Sensitive(rel) {
-			lines = append(lines, rel)
+		if Sensitive(rel) || Gitignored(root, rel, false) {
+			return nil
 		}
+		// A symlink with an innocent name must not advertise a
+		// sensitive target (ReadFile would refuse it anyway).
+		if d.Type()&os.ModeSymlink != 0 {
+			if target, err := filepath.EvalSymlinks(path); err == nil &&
+				(Sensitive(target) || Gitignored(root, rel, false)) {
+				return nil
+			}
+		}
+		lines = append(lines, rel)
 		return nil
 	})
 	sort.Strings(lines)
@@ -193,9 +211,17 @@ func ReadFile(root, rel string) (string, error) {
 	if Sensitive(rel) {
 		return "", fmt.Errorf("refused: sensitive file %s", rel)
 	}
+	if Gitignored(root, rel, false) {
+		return "", fmt.Errorf("refused: gitignored file %s (kept out of version control; not sent to the model)", rel)
+	}
 	cleanFull, err := contained(root, rel)
 	if err != nil {
 		return "", err
+	}
+	if fi, err := os.Stat(cleanFull); err != nil {
+		return "", err
+	} else if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("refused: not a regular file %s", rel)
 	}
 	b, err := os.ReadFile(cleanFull)
 	if err != nil {
@@ -487,17 +513,105 @@ func scrubbedEnv(env []string) []string {
 // sensitiveCommandRef reports whether a command plainly references
 // credential stores. Defence in depth only (a shell can spell a
 // path many ways); the approval prompt remains the real gate.
+// Quotes, backslash escapes and $HOME/${HOME}/~ spellings are
+// normalised first, and glob spellings count: `cat ~/.claude_s*`
+// reads the session cookie just as surely as the literal name
+// (M2 denylist glob bypass).
 func sensitiveCommandRef(command string) string {
 	lower := strings.ToLower(command)
+	lower = strings.NewReplacer(
+		"${home}", "~", "$home", "~", "'", "", "\"", "", "\\", "",
+	).Replace(lower)
 	for _, marker := range []string{
 		".claude_session", ".claude_api_key", ".claude_device",
-		".ssh/", ".aws/credentials", ".gnupg/", "id_rsa", "id_ed25519",
+		".claude_impersonate", ".ssh/", ".aws/credentials",
+		".gnupg/", "id_rsa", "id_ed25519", ".netrc",
+		".git-credentials", "cookies.sqlite", "logins.json",
 	} {
 		if strings.Contains(lower, marker) {
 			return marker
 		}
 	}
+	// Glob / partial spellings of the same stores, plus generic
+	// credential file globs. A token must look like a path (start
+	// or slash before the dot) so prose like "the .env file" in an
+	// echo is still caught -- that is fine, approval is cheap --
+	// while ordinary names (claude-pool, env.go) pass.
+	for _, pat := range []string{
+		".claude_*", ".claude-*", ".claude_s", ".claude_a",
+		".claude_d", ".claude_i", ".ssh*", ".aws*", ".gnupg*",
+		".env*", "*.pem", "*.key", "*.p12", "*.pfx", "id_*",
+		"id-*", "credential*", "session_key*", "sessionkey*",
+	} {
+		if globRef(lower, pat) {
+			return pat
+		}
+	}
 	return ""
+}
+
+// sensitiveSamples are representative credential file names a
+// command glob must not be able to expand to.
+var sensitiveSamples = []string{
+	".claude_session_key_main", ".claude_api_key",
+	".claude_device_id", ".claude_impersonate_token",
+	".env", ".env.local", "id_rsa", "id_ed25519", "credentials",
+	".netrc", ".git-credentials", "key.pem", "key.key",
+	".ssh", ".aws", ".gnupg", "cookies.sqlite", "logins.json",
+	"session_key", "sessionkey",
+}
+
+// globRef reports whether any whitespace/path token in the
+// normalised command matches the glob pattern pat (path.Match
+// semantics on the token and on each slash-separated segment).
+func globRef(command, pat string) bool {
+	for _, tok := range strings.FieldsFunc(command, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == ';' || r == '|' ||
+			r == '&' || r == '(' || r == ')' || r == '<' || r == '>'
+	}) {
+		tok = strings.Trim(tok, "`")
+		for _, seg := range strings.Split(tok, "/") {
+			if ok, _ := matchGlob(pat, seg); ok {
+				return true
+			}
+			// Partial literal prefix of a sensitive name with a
+			// glob tail: .claude_s* , .claude_s?ssion*, id_r*
+			if strings.ContainsAny(seg, "*?[") {
+				lit := seg[:strings.IndexAny(seg, "*?[")]
+				if len(lit) >= 4 && strings.HasPrefix(pat, lit) {
+					return true
+				}
+				// Reverse match: the token itself is a glob that
+				// would expand to a sensitive name (.e* -> .env,
+				// .s* -> .ssh, *.pem -> key.pem).
+				if strings.Trim(seg, "*?[].") != "" || strings.HasPrefix(seg, ".") {
+					for _, sample := range sensitiveSamples {
+						if ok, _ := filepath.Match(seg, sample); ok {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func matchGlob(pat, name string) (bool, error) {
+	// path.Match without importing path twice in this file's
+	// header churn: filepath.Match is equivalent for one segment
+	// on unix; on Windows the separator differs but segments here
+	// are already slash-split.
+	return filepath.Match(pat, name)
+}
+
+// SanitizeForModel makes command/git output safe to send to the
+// model: credential-shaped values are redacted and terminal /
+// invisible-format controls become visible escapes, so output
+// cannot smuggle a secret or hidden instructions past the user
+// who approved the command (M2).
+func SanitizeForModel(s string) string {
+	return redact.Text(SanitizeDisplay(s))
 }
 
 func RunCommand(root, command string, timeout time.Duration) string {
@@ -515,7 +629,7 @@ func RunCommand(root, command string, timeout time.Duration) string {
 	prepareCommand(cmd)
 	cmd.WaitDelay = 2 * time.Second
 	out, err := cmd.CombinedOutput()
-	s := string(out)
+	s := SanitizeForModel(string(out))
 	const cap = 8192
 	if len(s) > cap {
 		s = s[:cap] + "\n[... output truncated ...]"
@@ -533,9 +647,9 @@ func Git(root string, args ...string) string {
 	cmd.Dir = root
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return strings.TrimSpace(string(out)) + "\n[git: " + err.Error() + "]"
+		return strings.TrimSpace(SanitizeForModel(string(out))) + "\n[git: " + err.Error() + "]"
 	}
-	s := string(out)
+	s := SanitizeForModel(string(out))
 	if len(s) > 8192 {
 		s = s[:8192] + "\n[... truncated ...]"
 	}

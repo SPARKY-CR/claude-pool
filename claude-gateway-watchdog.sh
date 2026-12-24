@@ -27,7 +27,8 @@
 #                        auto: use the sidecar when python3 + curl_cffi
 #                        are available, else run the gateway direct.
 #                        on: sidecar required. off: gateway direct.
-#   GATEWAY_HOST         default 127.0.0.1 (keep it local)
+#   GATEWAY_HOST         default 127.0.0.1; non-loopback refused
+#                        unless CLAUDE_ALLOW_REMOTE=1 (plain HTTP)
 #   GATEWAY_PORT         default 8787
 #   SIDECAR_PORT         default 8790
 #   WATCHDOG_LOG_DIR     default $CLAUDE_GATEWAY_DIR/logs
@@ -101,6 +102,38 @@ pid_alive() {
     [ -n "$1" ] && kill -0 "$1" 2>/dev/null
 }
 
+is_loopback_host() {
+    case $1 in
+        127.*|localhost|*.localhost|::1) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+valid_number() { # value min max
+    case $1 in ''|*[!0-9]*) return 1 ;; esac
+    [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]
+}
+
+# pid_matches PID PATTERN: when /proc is available, the pid must
+# actually be our process (guards pidfile PID-reuse: stop must
+# never kill an unrelated process that inherited the number).
+pid_matches() {
+    pid_alive "$1" || return 1
+    if [ -r "/proc/$1/cmdline" ]; then
+        tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | grep -F -q -- "$2"
+        return $?
+    fi
+    return 0
+}
+
+refuse_symlink() {
+    if [ -L "$1" ]; then
+        log "refusing symlinked path: $1"
+        return 1
+    fi
+    return 0
+}
+
 # http_get URL -> body on stdout, non-zero exit when unreachable.
 http_get() {
     if command -v curl >/dev/null 2>&1; then
@@ -112,11 +145,18 @@ http_get() {
     fi
 }
 
-gateway_health() { http_get "http://$HOST:$PORT/health"; }
+gateway_health() {
+    case $HOST in
+        *:*) http_get "http://[$HOST]:$PORT/health" ;;
+        *)   http_get "http://$HOST:$PORT/health" ;;
+    esac
+}
 sidecar_health() { http_get "http://127.0.0.1:$SIDECAR_PORT/health"; }
 
 # rotate_log FILE: copy-truncate past the cap, keep one old copy.
 rotate_log() {
+    refuse_symlink "$1" || return 0
+    refuse_symlink "$1.1" || return 0
     [ -f "$1" ] || return 0
     size=$(wc -c < "$1" 2>/dev/null | tr -d ' ')
     case $size in ''|*[!0-9]*) return 0 ;; esac
@@ -138,9 +178,13 @@ backoff() {
     esac
 }
 
-stop_pid() {
+stop_pid() { # pid [cmdline-pattern]
     pid=$1
-    pid_alive "$pid" || return 0
+    if [ -n "${2:-}" ]; then
+        pid_matches "$pid" "$2" || return 0
+    else
+        pid_alive "$pid" || return 0
+    fi
     kill "$pid" 2>/dev/null
     i=0
     while pid_alive "$pid" && [ "$i" -lt 5 ]; do
@@ -153,13 +197,14 @@ stop_pid() {
 }
 
 prepare_log() {
+    refuse_symlink "$1" || return 1
     [ -f "$1" ] || : > "$1"
     chmod 600 "$1" 2>/dev/null
 }
 
 start_sidecar() {
-    stop_pid "$SC_PID"
-    prepare_log "$SC_LOG"
+    stop_pid "$SC_PID" "impersonate_proxy.py"
+    prepare_log "$SC_LOG" || return 1
     log "starting sidecar on 127.0.0.1:$SIDECAR_PORT"
     # Word splitting of *_EXTRA_ARGS is intentional (local config).
     # shellcheck disable=SC2086
@@ -186,8 +231,8 @@ start_sidecar() {
 }
 
 start_gateway() {
-    stop_pid "$GW_PID"
-    prepare_log "$GW_LOG"
+    stop_pid "$GW_PID" "serve"
+    prepare_log "$GW_LOG" || return 1
     if [ "$SIDECAR_ON" -eq 1 ]; then
         imp="http://127.0.0.1:$SIDECAR_PORT"
     else
@@ -256,22 +301,27 @@ sidecar_available() {
 
 cleanup() {
     log "stopping"
-    stop_pid "$GW_PID"
-    stop_pid "$SC_PID"
+    stop_pid "$GW_PID" "serve"
+    stop_pid "$SC_PID" "impersonate_proxy.py"
     rm -f "$GW_PIDFILE" "$SC_PIDFILE"
     rm -rf "$LOCK_DIR"
     exit 0
 }
 
 acquire_lock() {
+    refuse_symlink "$LOG_DIR" || return 1
+    refuse_symlink "$RUN_DIR" || return 1
     mkdir -p "$LOG_DIR" "$RUN_DIR" || return 1
+    refuse_symlink "$LOCK_DIR" || return 1
+    refuse_symlink "$GW_PIDFILE" || return 1
+    refuse_symlink "$SC_PIDFILE" || return 1
     chmod 700 "$LOG_DIR" 2>/dev/null
     if mkdir "$LOCK_DIR" 2>/dev/null; then
         printf '%s\n' "$$" > "$LOCK_DIR/pid"
         return 0
     fi
     old=$(cat "$LOCK_DIR/pid" 2>/dev/null || echo "")
-    if pid_alive "$old"; then
+    if pid_matches "$old" "claude-gateway-watchdog"; then
         log "another watchdog is already running (pid $old); exiting"
         return 1
     fi
@@ -300,7 +350,7 @@ cmd_status() {
 
 cmd_stop() {
     pid=$(cat "$LOCK_DIR/pid" 2>/dev/null || echo "")
-    if pid_alive "$pid"; then
+    if pid_matches "$pid" "claude-gateway-watchdog"; then
         log "stopping watchdog pid $pid"
         kill "$pid" 2>/dev/null
         i=0
@@ -312,7 +362,10 @@ cmd_stop() {
     # Fallback: children recorded in pidfiles.
     for file in "$GW_PIDFILE" "$SC_PIDFILE"; do
         pid=$(cat "$file" 2>/dev/null || echo "")
-        stop_pid "$pid"
+        case $file in
+            *gateway*) stop_pid "$pid" "serve" ;;
+            *)         stop_pid "$pid" "impersonate_proxy.py" ;;
+        esac
         rm -f "$file"
     done
     rm -rf "$LOCK_DIR"
@@ -320,6 +373,15 @@ cmd_stop() {
 }
 
 cmd_run() {
+    if ! is_loopback_host "$HOST" && [ "${CLAUDE_ALLOW_REMOTE:-}" != "1" ]; then
+        log "refusing non-loopback GATEWAY_HOST=$HOST over plain HTTP; set CLAUDE_ALLOW_REMOTE=1 only behind a TLS proxy/SSH tunnel"
+        exit 1
+    fi
+    valid_number "$PORT" 1 65535 || { log "bad GATEWAY_PORT=$PORT"; exit 1; }
+    valid_number "$SIDECAR_PORT" 1 65535 || { log "bad SIDECAR_PORT=$SIDECAR_PORT"; exit 1; }
+    valid_number "$INTERVAL" 1 3600 || { log "bad WATCHDOG_INTERVAL=$INTERVAL"; exit 1; }
+    valid_number "$MAX_LOG" 1024 1073741824 || { log "bad WATCHDOG_MAX_LOG_BYTES=$MAX_LOG"; exit 1; }
+    valid_number "$START_WAIT" 1 600 || { log "bad WATCHDOG_START_WAIT=$START_WAIT"; exit 1; }
     find_binary || exit 1
     case $SIDECAR_MODE in
         off)
@@ -395,6 +457,10 @@ cmd_run() {
         esac
     done
 }
+
+if [ "${WATCHDOG_LIB:-}" = "1" ]; then
+    return 0 2>/dev/null || exit 0
+fi
 
 case ${1:-run} in
     run) cmd_run ;;

@@ -1,13 +1,17 @@
 package commands
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -17,10 +21,62 @@ import (
 )
 
 const (
-	repoSlug        = "SPARKY-CR/claude-pool"
-	installerURLFmt = "https://raw.githubusercontent.com/" + repoSlug + "/%s/install.sh" // pinned to release tag, never main (audit M1)
+	repoSlug = "SPARKY-CR/claude-pool"
+	// Installer and checksums come from the release assets of the
+	// exact tag being installed, and the installer is checksum-
+	// verified before it is executed (M1). No signing key exists,
+	// so this proves integrity against the release's own
+	// SHA256SUMS, not provenance; see SECURITY.md for the
+	// attestation step the maintainer still has to enable.
+	releaseAssetFmt = "https://github.com/" + repoSlug + "/releases/download/%s/%s"
 	releaseAPI      = "https://api.github.com/repos/" + repoSlug + "/releases/latest"
 )
+
+var releaseTagRe = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$`)
+
+func validReleaseTag(tag string) bool { return releaseTagRe.MatchString(tag) }
+
+// verifyChecksumAsset checks data against the single SHA256SUMS
+// line for name. Missing, duplicated or malformed lines fail
+// closed: an unverifiable installer is never executed.
+func verifyChecksumAsset(data []byte, sums, name string) error {
+	sum := sha256.Sum256(data)
+	want := hex.EncodeToString(sum[:])
+	found := ""
+	for _, line := range strings.Split(sums, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			continue
+		}
+		if strings.TrimPrefix(fields[1], "*") == name {
+			if found != "" {
+				return fmt.Errorf("duplicate checksum line for %s", name)
+			}
+			found = strings.ToLower(fields[0])
+		}
+	}
+	if found == "" {
+		return fmt.Errorf("no checksum for %s in SHA256SUMS.txt", name)
+	}
+	if len(found) != 64 || found != want {
+		return fmt.Errorf("checksum mismatch for %s; not installing", name)
+	}
+	return nil
+}
+
+// redirectAllowed limits update downloads to GitHub hosts over
+// https, so a redirect cannot bounce the installer fetch (or the
+// release metadata) to a third party.
+func redirectAllowed(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "github.com" || host == "api.github.com" ||
+		host == "raw.githubusercontent.com" ||
+		strings.HasSuffix(host, ".githubusercontent.com")
+}
 
 // Update: claude update [--check]
 // Numbered steps, never silent: check latest release, compare with
@@ -60,22 +116,34 @@ func Update(current string, args []string) error {
 		return fmt.Errorf("could not find this binary's folder; reinstall with the one-line installer from the README")
 	}
 	fmt.Printf("[2/3] Downloading installer and updating in %s ...\n", dir)
-	script, err := downloadText(fmt.Sprintf(installerURLFmt, latest))
+	sums, err := downloadText(fmt.Sprintf(releaseAssetFmt, latest, "SHA256SUMS.txt"))
+	if err != nil {
+		return fmt.Errorf("could not download release checksums (%v); not updating unverified, retry or use the one-line install command from the README", err)
+	}
+	script, err := downloadText(fmt.Sprintf(releaseAssetFmt, latest, "install.sh"))
 	if err != nil {
 		return fmt.Errorf("could not download installer (%v); retry, or use the one-line install command from the README", err)
 	}
+	if err := verifyChecksumAsset([]byte(script), sums, "install.sh"); err != nil {
+		return fmt.Errorf("installer verification failed (%v); not executing it", err)
+	}
+	fmt.Println("      Installer checksum OK (" + latest + ")")
 	tmp, err := os.CreateTemp("", "claude-pool-install-*.sh")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(tmp.Name())
+	tmp.Chmod(0o600)
 	if _, err := tmp.WriteString(script); err != nil {
 		tmp.Close()
 		return err
 	}
 	tmp.Close()
 	cmd := exec.Command("bash", tmp.Name())
-	cmd.Env = append(os.Environ(), "INSTALL_DIR="+dir)
+	// Pin the installer to the exact tag just verified, so a
+	// newer release landing mid-update cannot swap the payload.
+	cmd.Env = append(os.Environ(), "INSTALL_DIR="+dir,
+		"CLAUDE_POOL_VERSION="+latest)
 	cmd.Stdout, cmd.Stderr, cmd.Stdin = os.Stdout, os.Stderr, os.Stdin
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("installer failed (%v); your accounts are untouched, retry %s update", err, SelfCmd())
@@ -111,14 +179,24 @@ func latestRelease() (string, error) {
 	var rel struct {
 		TagName string `json:"tag_name"`
 	}
-	if err := json.Unmarshal([]byte(body), &rel); err != nil || rel.TagName == "" {
+	if err := json.Unmarshal([]byte(body), &rel); err != nil ||
+		!validReleaseTag(rel.TagName) {
 		return "", fmt.Errorf("unexpected release response")
 	}
 	return rel.TagName, nil
 }
 
 func downloadText(url string) (string, error) {
-	client := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{ForceAttemptHTTP2: true, DialContext: netutil.DialContext}}
+	client := &http.Client{
+		Timeout:   30 * time.Second,
+		Transport: &http.Transport{ForceAttemptHTTP2: true, DialContext: netutil.DialContext},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 || !redirectAllowed(req.URL.String()) {
+				return fmt.Errorf("redirect to disallowed host %s", req.URL.Host)
+			}
+			return nil
+		},
+	}
 	resp, err := client.Get(url)
 	if err != nil {
 		return "", err

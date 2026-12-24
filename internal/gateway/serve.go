@@ -25,6 +25,10 @@ func Serve(host, port, apiKey, proxy string) error {
 	if port == "" {
 		port = "8787"
 	}
+	allowRemote := AllowRemoteFromEnv()
+	if err := ValidateBindHost(host, allowRemote); err != nil {
+		return err
+	}
 	created := false
 	if apiKey == "" {
 		var err error
@@ -49,6 +53,8 @@ func Serve(host, port, apiKey, proxy string) error {
 		keyNote = "new key, saved in ~/.claude_api_key"
 	}
 	gw := New(apiKey, proxy)
+	gw.BindHost = host
+	gw.AllowRemote = allowRemote
 	accountRows := make([][2]string, 0, len(accounts))
 	for _, name := range accounts {
 		label := accountmeta.EmailOf(name)
@@ -100,8 +106,8 @@ func Serve(host, port, apiKey, proxy string) error {
 		fmt.Println(l)
 	}
 	fmt.Println("  Listening. Ctrl+C to stop. Point your agent at the OpenAI API above.")
-	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
-		fmt.Println("  Warning: bound beyond localhost over plain HTTP. The API key and all prompts/replies travel unencrypted and can be sniffed; anyone with the key can use your accounts. Use a TLS reverse proxy or SSH tunnel.")
+	if !IsLoopbackHost(host) {
+		fmt.Println("  Warning: bound beyond localhost over plain HTTP (--allow-remote). The API key and all prompts/replies travel unencrypted and can be sniffed; anyone with the key can use your accounts. Use a TLS reverse proxy or SSH tunnel, and set CLAUDE_ALLOWED_HOSTS to your proxy hostname to keep the Host check strict.")
 	}
 	// Keep the model catalog fresh from Claude itself so a newly
 	// released model appears without a restart or code change.

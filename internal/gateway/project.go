@@ -289,8 +289,10 @@ func slimValue(v any, depth int) any {
 // projectHeader is the seeded header text plus its version hash.
 func projectHeader(system string, tools []Tool) (string, string) {
 	head := promptHead(system, slimTools(tools), "")
-	return head, hashOf(head)
+	return head, hashOf(canonicalText(head))
 }
+
+var errProjectNegativeCached = fmt.Errorf("project ensure recently failed (negative cache)")
 
 type projectCacheEntry struct {
 	uuid string
@@ -329,6 +331,10 @@ func (s *Server) ensureProject(ctx context.Context, account, header, hash string
 			s.projectCache = map[string]projectCacheEntry{}
 		}
 		cached, ok := s.projectCache[key]
+		if ok && cached.uuid == "" && time.Since(cached.at) < 60*time.Second {
+			s.mu.Unlock()
+			return "", false, errProjectNegativeCached
+		}
 		if ok && cached.uuid != "" && time.Since(cached.at) < projectCacheTTL {
 			s.mu.Unlock()
 			return cached.uuid, false, nil
@@ -343,7 +349,7 @@ func (s *Server) ensureProject(ctx context.Context, account, header, hash string
 				if flight.err == nil && flight.uuid != "" {
 					return flight.uuid, false, nil
 				}
-				continue // leader failed; retry (maybe as leader)
+				return "", false, flight.err // N4: share leader failure
 			case <-ctx.Done():
 				return "", false, ctx.Err()
 			}
@@ -371,6 +377,12 @@ func (s *Server) ensureProjectOnce(ctx context.Context, account, header, hash, k
 	}
 	uuid, seeded, err := pr.EnsureProject(ctx, account, header, hash)
 	if err != nil || uuid == "" {
+		s.mu.Lock()
+		if s.projectCache == nil {
+			s.projectCache = map[string]projectCacheEntry{}
+		}
+		s.projectCache[key] = projectCacheEntry{uuid: "", at: time.Now()}
+		s.mu.Unlock()
 		if err == nil {
 			err = errNoProjectRunner
 		}

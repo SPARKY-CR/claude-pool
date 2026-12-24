@@ -21,7 +21,7 @@ Security:
   it is operational metadata about your accounts.
 
 Usage:
-    pip install curl_cffi
+    pip install 'curl_cffi==0.13.0'  (pinned; see SECURITY.md on hashes)
     python3 impersonate_proxy.py [--port 8790] [--impersonate chrome154]
 
 Then run the gateway with the sidecar enabled:
@@ -111,6 +111,8 @@ def mask_path(path):
 
 def open_log_file(path):
     """Open (append) a log file with 0600 permissions."""
+    if os.path.islink(path):
+        raise OSError("refusing symlinked log file: %s" % path)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     os.chmod(path, 0o600)
     return os.fdopen(fd, "a", encoding="utf-8")
@@ -144,7 +146,12 @@ def load_or_create_token(path=TOKEN_PATH):
     env = os.environ.get("CLAUDE_IMPERSONATE_TOKEN", "")
     if env:
         return env
+    if os.path.islink(path):
+        raise OSError("refusing symlinked token file: %s" % path)
     try:
+        # Tighten a loosened token file before trusting it (L3).
+        if os.path.exists(path):
+            os.chmod(path, 0o600)
         with open(path, "r", encoding="utf-8") as fh:
             token = fh.read().strip()
         if token:
@@ -159,13 +166,45 @@ def load_or_create_token(path=TOKEN_PATH):
     return token
 
 
+PROXY_SCHEMES = {"socks5h", "socks5", "http", "https"}
+
+
+def valid_proxy(raw):
+    """IMPERSONATE_PROXY allowlist: known scheme, host and port,
+    no path/query/fragment. Cookie headers egress through this
+    proxy, so a typo'd or injected value must fail closed instead
+    of silently routing credentials somewhere unexpected."""
+    if not raw:
+        return True
+    try:
+        u = urlparse(raw)
+        port = u.port
+    except ValueError:
+        return False
+    return (u.scheme in PROXY_SCHEMES and bool(u.hostname)
+            and port is not None and 1 <= port <= 65535
+            and u.path in ("", "/") and not u.query and not u.fragment)
+
+
+def mask_proxy(raw):
+    try:
+        u = urlparse(raw)
+        return "%s://%s:%s" % (u.scheme, u.hostname, u.port)
+    except ValueError:
+        return "<invalid proxy>"
+
+
 def target_allowed(url):
     try:
         u = urlparse(url)
     except ValueError:
         return False
+    try:
+        port = u.port
+    except ValueError:
+        return False
     return (u.scheme == "https" and u.hostname == ALLOWED_HOST
-            and u.port in (None, 443) and not u.username and not u.password)
+            and port in (None, 443) and not u.username and not u.password)
 
 
 def make_session(impersonate):
@@ -323,6 +362,8 @@ def forward(session, method, url, headers, body):
             pass  # idle abort is best-effort; never break the request
     proxy = os.environ.get("IMPERSONATE_PROXY", "")
     if proxy:
+        if not valid_proxy(proxy):
+            raise ValueError("invalid IMPERSONATE_PROXY")
         kwargs["proxies"] = {"http": proxy, "https": proxy}
     if body:
         kwargs["data"] = body
@@ -348,7 +389,21 @@ def make_handler(token, session_factory):
             self.end_headers()
             self.wfile.write(body)
 
+        def _host_ok(self):
+            # DNS-rebinding defence: binds loopback, so only a
+            # loopback Host header is legitimate.
+            host = (self.headers.get("Host") or "").strip().lower()
+            if host.startswith("["):
+                host = host[1:].split("]", 1)[0]
+            else:
+                host = host.split(":", 1)[0]
+            return host in ("127.0.0.1", "localhost", "::1", "") or \
+                host.endswith(".localhost")
+
         def do_GET(self):
+            if not self._host_ok():
+                self._fail(403, "host not allowed")
+                return
             if self.path == "/health":
                 body = b'{"ok":true}'
                 self.send_response(200)
@@ -360,6 +415,9 @@ def make_handler(token, session_factory):
             self._fail(404, "not found")
 
         def do_POST(self):
+            if not self._host_ok():
+                self._fail(403, "host not allowed")
+                return
             if self.path != "/forward":
                 self._fail(404, "not found")
                 return
@@ -376,6 +434,9 @@ def make_handler(token, session_factory):
                 method = str(envelope["method"]).upper()
                 url = str(envelope["url"])
                 headers = dict(envelope.get("headers") or {})
+                if not all(isinstance(k, str) and isinstance(v, str)
+                           for k, v in headers.items()):
+                    raise TypeError("headers must be strings")
                 body = base64.b64decode(envelope.get("body_b64") or "")
             except (ValueError, KeyError, TypeError):
                 self._fail(400, "bad envelope")
@@ -485,6 +546,12 @@ def main(argv=None):
                         help="append logs to this file (created chmod 600) "
                              "instead of stdout/stderr")
     args = parser.parse_args(argv)
+    proxy = os.environ.get("IMPERSONATE_PROXY", "")
+    if proxy and not valid_proxy(proxy):
+        log_line("invalid IMPERSONATE_PROXY %s; use "
+                 "socks5h://host:port (credentials are masked here)"
+                 % mask_proxy(proxy), err=True)
+        return 2
     if args.log_file:
         global _LOG_FH, _LOG_PATH
         _LOG_PATH = os.path.expanduser(args.log_file)
@@ -492,7 +559,7 @@ def main(argv=None):
     try:
         make_session(args.impersonate)  # fail early if curl_cffi missing
     except ImportError:
-        log_line("curl_cffi is not installed. Run: pip install curl_cffi",
+        log_line("curl_cffi is not installed. Run: pip install 'curl_cffi==0.13.0'",
                  err=True)
         return 1
     token = load_or_create_token()

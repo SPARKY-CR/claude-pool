@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func postHeader(t *testing.T, srv *Server, path, body string, headers map[string]string) *httptest.ResponseRecorder {
@@ -317,9 +318,20 @@ func TestOfficialFallbackNotOnRateLimit(t *testing.T) {
 func TestUsageHeaderAndEndpoint(t *testing.T) {
 	setupHome(t, "a1")
 	srv := testServer(&fakeRunner{reply: "hi"})
-	rec := post(t, srv, "/v1/chat/completions",
+	// Usage is cached/background (N9): first reply triggers the
+	// refresh, a later reply carries the header.
+	post(t, srv, "/v1/chat/completions",
 		`{"messages":[{"role":"user","content":"hi"}]}`, "test-key")
-	h := rec.Header().Get("X-Claude-Pool-Usage")
+	var h string
+	for i := 0; i < 50; i++ {
+		rec := post(t, srv, "/v1/chat/completions",
+			`{"messages":[{"role":"user","content":"hi2"}]}`, "test-key")
+		h = rec.Header().Get("X-Claude-Pool-Usage")
+		if h != "" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if !strings.Contains(h, "account=a1") || !strings.Contains(h, "five_hour=42%") ||
 		!strings.Contains(h, "resets_at=") {
 		t.Fatalf("usage header: %q", h)

@@ -56,8 +56,10 @@ folder instead, set `INSTALL_DIR`, for example
 command for that folder. Pin a release instead of latest with
 `CLAUDE_POOL_VERSION=vX.Y.Z` or
 `curl -fsSL .../install.sh | bash -s -- --version vX.Y.Z`.
-Checksums prove integrity, not provenance (no signing key; see
-SECURITY.md, including the attestation step and
+Releases are Ed25519-signed: the installer and `claude update`
+verify `SHA256SUMS.txt.sig` against the embedded public key
+before trusting checksums, and fail closed on a missing or
+tampered signature (see SECURITY.md; optional extra:
 `CLAUDE_POOL_REQUIRE_ATTESTATION=1`). Then:
 
 ```sh

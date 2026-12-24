@@ -51,57 +51,67 @@
   platform (`pip download` + `pip hash`) and install with
   `--require-hashes`; do not install an unpinned `curl_cffi`.
 
-## Release integrity (no signing key)
+## Release integrity (Ed25519 signing)
 
-There is no release signing key, so releases cannot be signed
-today. What exists, and its limits:
+Every release carries `SHA256SUMS.txt` covering the archives and
+`install.sh`, plus `SHA256SUMS.txt.sig`: a detached Ed25519
+signature over the exact checksum file, made in CI with the
+maintainer's private key. The matching public key is embedded in
+`install.sh` (`RELEASE_PUBKEY_B64`) and in
+`internal/commands/release_signing.go` (`releasePublicKeyB64`).
 
-- Every release carries `SHA256SUMS.txt` covering the archives
-  and `install.sh`. The installer verifies the archive checksum
-  (mandatory, fail-closed, exactly one entry) and refuses unsafe
-  tar entries; `claude update` downloads the installer from the
-  release assets and checksum-verifies it before executing, then
-  pins the installer to that exact tag. Pin a version yourself
-  with `CLAUDE_POOL_VERSION=vX.Y.Z` or `install.sh --version
-  vX.Y.Z` instead of tracking latest.
-- A checksum in the same release proves integrity against
-  corruption or a swapped asset, **not** provenance: whoever can
-  replace the release can replace the sums too.
+- The installer verifies the signature (needs `openssl`; Termux:
+  `pkg install openssl`) before trusting any checksum, then
+  verifies the archive checksum (mandatory, fail-closed, exactly
+  one entry) and refuses unsafe tar entries. `claude update`
+  verifies the signature, downloads the installer from the
+  release assets, checksum-verifies it before executing, and pins
+  the installer to that exact tag. A missing, malformed,
+  wrong-key or tampered signature fails closed once a public key
+  is embedded. Pin a version yourself with
+  `CLAUDE_POOL_VERSION=vX.Y.Z` or `install.sh --version vX.Y.Z`.
+- The private key exists only as the GitHub Actions secret
+  `RELEASE_SIGNING_KEY` and in the maintainer's offline backup.
+  It is never in this repo, chat or logs. If it is lost, a new
+  key pair must be generated, the new public key embedded, and
+  users update once by hand (old binaries refuse new signatures).
+- Transition: until the maintainer completes the steps below and
+  the public key is embedded, releases are checksum-only and the
+  installer/updater print a warning saying so.
 
-### Maintainer step still needed: build-provenance attestation
+### Maintainer steps to enable signing (in this order)
 
-The GitHub workflow cannot be pushed by the connector used for
-day-to-day work, so this step is documented here for the
-maintainer to apply by hand (web UI or a local clone). It needs
-no signing key: GitHub's OIDC identity signs the provenance.
+1. On your own device: `bash ci/gen-signing-key.sh` (Termux:
+   `pkg install openssl` first). It writes the private key to a
+   chmod-600 file, prints only the public key, and refuses to
+   overwrite an existing key.
+2. GitHub repo -> Settings -> Secrets and variables -> Actions ->
+   New repository secret: name `RELEASE_SIGNING_KEY`, value = the
+   whole private-key file contents. Keep an offline backup of
+   that file; never send it anywhere else.
+3. Apply the workflow change by hand (the connector used for
+   day-to-day work cannot push workflow files): in
+   `.github/workflows/ci.yml`, give the `build all platforms`
+   step the secret:
 
-In `.github/workflows/ci.yml`, after the `build all platforms`
-step and before the release step, add (permissions at job level;
-keep the existing `contents: write` for the release step):
+   ```yaml
+      - name: build all platforms
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: bash ci/build.sh
+   ```
 
-```yaml
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
-    steps:
-      # ... existing steps ...
-      - name: attest build provenance
-        if: github.event_name == 'push'
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: |
-            dist/claude-pool-*.tar.gz
-            dist/claude-pool-*.zip
-            dist/install.sh
-            dist/SHA256SUMS.txt
-```
+4. Embed the printed public key in both `install.sh`
+   (`RELEASE_PUBKEY_B64`) and `internal/commands/release_signing.go`
+   (`releasePublicKeyB64`) in one commit. From that push on, CI
+   fails closed if the secret is missing, and installer/updater
+   refuse unsigned or tampered releases.
 
-Users can then verify a download with
-`gh attestation verify <file> --repo SPARKY-CR/claude-pool`, or
-require it in the installer with
-`CLAUDE_POOL_REQUIRE_ATTESTATION=1` (needs `gh`). Until the
-maintainer applies this, that flag will fail closed — by design.
+Optional extra: GitHub build-provenance attestation (OIDC, no
+key) can be required in the installer with
+`CLAUDE_POOL_REQUIRE_ATTESTATION=1` (needs `gh`); it complements,
+not replaces, the signature above.
 
 - CI checks (vet, race tests, pinned `govulncheck`, Python and
   shell tests) run from `ci/build.sh` when `CI=true` or

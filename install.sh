@@ -6,14 +6,23 @@
 # $PREFIX/bin). Pin a release instead of latest with
 #   CLAUDE_POOL_VERSION=v1.2.3 bash install.sh
 #   curl -fsSL .../install.sh | bash -s -- --version v1.2.3
-# Checksums prove integrity against the release's SHA256SUMS, not
-# provenance (no signing key); set CLAUDE_POOL_REQUIRE_ATTESTATION=1
-# to also require a GitHub build-provenance attestation via gh.
+# SHA256SUMS.txt is verified against the embedded Ed25519 release
+# public key (RELEASE_PUBKEY_B64 below) before any checksum is
+# trusted; a missing/tampered signature fails closed. Set
+# CLAUDE_POOL_REQUIRE_ATTESTATION=1 to also require a GitHub
+# build-provenance attestation via gh.
 # Set INSTALL_DIR to install elsewhere, e.g. INSTALL_DIR=$HOME/claude
 # No root, no Go needed. Windows: see README (zip download).
 set -euo pipefail
 
 REPO="SPARKY-CR/claude-pool"
+# Maintainer's Ed25519 release-signing public key (raw 32 bytes,
+# base64). Must match releasePublicKeyB64 in
+# internal/commands/release_signing.go; generate with
+# ci/gen-signing-key.sh. Empty = signing not configured yet
+# (transition: checksum-only with a printed warning). Once set,
+# signature verification is mandatory and fails closed.
+RELEASE_PUBKEY_B64=""
 TMP_DIR=""
 
 cleanup() {
@@ -91,6 +100,40 @@ verify_checksum() {
   fi
 }
 
+# verify_signature SUMSFILE SIGFILE PUBKEY_B64: detached Ed25519
+# signature (base64 in SIGFILE) over the exact SUMSFILE bytes.
+# Missing openssl, missing/malformed signature or a mismatch all
+# fail closed. Needs openssl (Termux: pkg install openssl).
+verify_signature() {
+  local sums="$1" sigfile="$2" pub_b64="$3" dir
+  dir="$(dirname "$sums")"
+  command -v openssl >/dev/null 2>&1 || {
+    echo "Signature verification needs openssl. Termux: pkg install openssl" >&2
+    return 1
+  }
+  [ -s "$sigfile" ] || { echo "Release signature file missing/empty." >&2; return 1; }
+  # Raw Ed25519 public key -> SubjectPublicKeyInfo DER -> PEM.
+  { printf '\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00'
+    printf '%s' "$pub_b64" | openssl base64 -d -A 2>/dev/null
+  } > "$dir/.release-pub.der" || return 1
+  if [ "$(wc -c < "$dir/.release-pub.der")" != "44" ]; then
+    echo "Embedded release public key is malformed." >&2; return 1
+  fi
+  openssl pkey -pubin -inform DER -in "$dir/.release-pub.der" \
+    -out "$dir/.release-pub.pem" 2>/dev/null || {
+    echo "Embedded release public key is malformed." >&2; return 1; }
+  tr -d ' \t\r\n' < "$sigfile" | openssl base64 -d -A \
+    > "$dir/.release.sig" 2>/dev/null || {
+    echo "Release signature is malformed." >&2; return 1; }
+  if [ "$(wc -c < "$dir/.release.sig")" != "64" ]; then
+    echo "Release signature is malformed." >&2; return 1
+  fi
+  openssl pkeyutl -verify -pubin -inkey "$dir/.release-pub.pem" \
+    -rawin -in "$sums" -sigfile "$dir/.release.sig" >/dev/null 2>&1 || {
+    echo "Release signature does not match SHA256SUMS.txt." >&2; return 1; }
+  return 0
+}
+
 # safe_tar_list ARCHIVE: refuse absolute paths, .. components and
 # link entries before extraction, so a tampered archive cannot
 # write outside the staging dir even if checksums were swapped.
@@ -149,7 +192,18 @@ main() {
   download "$url" "$TMP_DIR/$archive"
   download "https://github.com/${REPO}/releases/download/${version}/SHA256SUMS.txt" "$TMP_DIR/SHA256SUMS.txt"
 
-  step 3 "Verifying checksum"
+  step 3 "Verifying signature and checksum"
+  if [ -n "$RELEASE_PUBKEY_B64" ]; then
+    download "https://github.com/${REPO}/releases/download/${version}/SHA256SUMS.txt.sig" "$TMP_DIR/SHA256SUMS.txt.sig" || {
+      echo "Could not download release signature; not installing unverified." >&2; exit 1
+    }
+    verify_signature "$TMP_DIR/SHA256SUMS.txt" "$TMP_DIR/SHA256SUMS.txt.sig" "$RELEASE_PUBKEY_B64" || {
+      echo "Signature verification failed; not installing." >&2; exit 1
+    }
+    echo "Signature OK"
+  else
+    echo "Warning: release signing key not embedded yet; checksum-only verification."
+  fi
   verify_checksum "$archive" "$TMP_DIR/SHA256SUMS.txt" || {
     echo "Checksum verification failed; not installing." >&2; exit 1
   }

@@ -85,5 +85,21 @@ if command -v sha256sum >/dev/null 2>&1; then
 else
   shasum -a 256 claude-pool-* install.sh > SHA256SUMS.txt
 fi
+cd ..
+
+# Sign the checksums with the maintainer's Ed25519 release key.
+# The private key comes only from the RELEASE_SIGNING_KEY env var
+# (GitHub Actions secret, added by the maintainer; see
+# SECURITY.md). Once a public key is embedded in install.sh, a
+# CI build without the secret fails closed instead of publishing
+# an unsigned release users would refuse.
+if [ -n "${RELEASE_SIGNING_KEY:-}" ]; then
+  go run ./ci/sign-release "$OUT/SHA256SUMS.txt"
+elif grep -q '^RELEASE_PUBKEY_B64="[^"]' install.sh && [ "${CI:-}" = "true" ]; then
+  echo "RELEASE_SIGNING_KEY secret missing but a public key is embedded; refusing unsigned release" >&2
+  exit 1
+else
+  echo "note: RELEASE_SIGNING_KEY not set; release is unsigned (signing not configured yet)"
+fi
 echo "done: $OUT"
-ls -lh
+ls -lh "$OUT"

@@ -23,11 +23,11 @@ import (
 const (
 	repoSlug = "SPARKY-CR/claude-pool"
 	// Installer and checksums come from the release assets of the
-	// exact tag being installed, and the installer is checksum-
-	// verified before it is executed (M1). No signing key exists,
-	// so this proves integrity against the release's own
-	// SHA256SUMS, not provenance; see SECURITY.md for the
-	// attestation step the maintainer still has to enable.
+	// exact tag being installed. SHA256SUMS.txt is verified
+	// against the embedded Ed25519 release public key
+	// (release_signing.go) and the installer is checksum-verified
+	// before it is executed (M1); any signature failure fails
+	// closed once a key is embedded.
 	releaseAssetFmt = "https://github.com/" + repoSlug + "/releases/download/%s/%s"
 	releaseAPI      = "https://api.github.com/repos/" + repoSlug + "/releases/latest"
 )
@@ -119,6 +119,18 @@ func Update(current string, args []string) error {
 	sums, err := downloadText(fmt.Sprintf(releaseAssetFmt, latest, "SHA256SUMS.txt"))
 	if err != nil {
 		return fmt.Errorf("could not download release checksums (%v); not updating unverified, retry or use the one-line install command from the README", err)
+	}
+	if releasePublicKeyB64 != "" {
+		sig, err := downloadText(fmt.Sprintf(releaseAssetFmt, latest, "SHA256SUMS.txt.sig"))
+		if err != nil {
+			return fmt.Errorf("could not download release signature (%v); not updating unverified", err)
+		}
+		if err := verifyReleaseSignature(sums, sig, releasePublicKeyB64); err != nil {
+			return fmt.Errorf("release signature verification failed (%v); not updating", err)
+		}
+		fmt.Println("      Release signature OK (" + latest + ")")
+	} else {
+		fmt.Println("      Warning: release signing key not embedded yet; checksum-only verification.")
 	}
 	script, err := downloadText(fmt.Sprintf(releaseAssetFmt, latest, "install.sh"))
 	if err != nil {

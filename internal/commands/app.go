@@ -82,7 +82,7 @@ Aliases: /n new, /m model, /s status, /h help, /q exit.
 Type / then Tab to complete a command.
 Multiline: end a line with \ to continue, or use /paste.
 Ctrl+C stops a reply; the app stays open.
-Setup:  claude setup [--account main] [--proxy <url>] [--warp off|on|auto]
+Setup:  claude setup (email read automatically; no name needed) [--proxy <url>] [--warp off|on|auto]
 Chat:   claude [--account main] [--proxy <url>] [--warp off|on|auto] [--style warm]
 Serve:  claude serve [--port 8787] [--impersonate http://127.0.0.1:8790] [--warp off|on|auto]
 WARP:   --warp on    Always egress through local WARP proxy (socks5h://127.0.0.1:40000)
@@ -327,6 +327,78 @@ func Setup(account, proxy string) error {
 	return setupWithIO(account, proxy, u)
 }
 
+// probeExistingIdentity learns email/org for a legacy saved account
+// read-only, so duplicate setup updates it instead of duplicating.
+func probeExistingIdentity(name, proxy string) (string, string) {
+	cookie, err := transport.ResolveCookie("", name)
+	if err != nil {
+		return "", ""
+	}
+	client, err := transport.New(cookie, transport.ResolveProxy(proxy))
+	if err != nil {
+		return "", ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	org, err := client.OrgUUID(ctx)
+	if err != nil || org == "" {
+		return "", ""
+	}
+	email, _, err := client.Bootstrap(ctx, org)
+	if err != nil {
+		return "", org
+	}
+	if email != "" {
+		accounts.SetEmail(name, email)
+	}
+	return email, org
+}
+
+// resolveSetupName picks the saved name without asking: duplicate
+// email/org/session updates the existing account; otherwise the
+// email-derived safe name (hash suffix only on collision).
+func resolveSetupName(explicit, email, orgID, session, proxy string) (string, bool) {
+	if email != "" {
+		if existing := accounts.NameForEmail(email); existing != "" {
+			return existing, true
+		}
+	}
+	for _, name := range transport.ListAccounts() {
+		if b, err := os.ReadFile(transport.AccountFile(name)); err == nil {
+			if s, _ := transport.ParseCookieText(string(b)); s != "" && s == session {
+				return name, true
+			}
+		}
+		if email == "" {
+			continue
+		}
+		if known := accounts.EmailOf(name); known != "" {
+			continue
+		}
+		foundEmail, foundOrg := probeExistingIdentity(name, proxy)
+		if foundEmail == email || (foundOrg != "" && foundOrg == orgID) {
+			return name, true
+		}
+	}
+	if explicit != "" {
+		_, err := os.Stat(transport.AccountFile(explicit))
+		return explicit, err == nil
+	}
+	name := transport.AccountNameForEmail(email)
+	if name == "" {
+		sum := sha256.Sum256([]byte(orgID))
+		name = "account-" + hex.EncodeToString(sum[:])[:6]
+	}
+	if _, err := os.Stat(transport.AccountFile(name)); err == nil {
+		// Collision with a different/unknown account: never overwrite.
+		name = name + "_" + transport.EmailHashSuffix(email+orgID)
+		if _, err := os.Stat(transport.AccountFile(name)); err == nil {
+			return name, true
+		}
+	}
+	return name, false
+}
+
 func setupWithIO(account, proxy string, u *setupIO) error {
 	p := u.palette()
 	u.println(render.Banner("Claude setup", "Connect your Claude account. The cookie stays on this device.", p, u.color, u.width)...)
@@ -415,6 +487,7 @@ func setupWithIO(account, proxy string, u *setupIO) error {
 	seenOrg := map[string]bool{}
 	saved := 0
 	var savedNames []string
+	var savedLabels []string
 	for i, it := range items {
 		u.println(render.Hint(fmt.Sprintf("Validating cookie %d of %d...", i+1, len(items)), p, u.color, u.width)...)
 		client, err := transport.New(transport.CookieHeader(it.session, it.clearance), transport.ResolveProxy(proxy))
@@ -447,19 +520,24 @@ func setupWithIO(account, proxy string, u *setupIO) error {
 			continue
 		}
 		seenOrg[orgID] = true
-		sum := sha256.Sum256([]byte(orgID))
-		suggested := "account-" + hex.EncodeToString(sum[:])[:6]
-		name := account
-		if name == "" {
-			answer := u.readVisible(fmt.Sprintf("     Account name [%s]: ", suggested))
-			name = strings.TrimSpace(answer)
-			if name == "" {
-				name = suggested
-			}
+		bctx, bcancel := context.WithTimeout(context.Background(), 30*time.Second)
+		email, _, berr := client.Bootstrap(bctx, orgID)
+		bcancel()
+		if berr != nil {
+			u.println(render.Bad(fmt.Sprintf("Cookie %d not saved: %s", i+1, berr), p, u.color, u.width)...)
+			continue
 		}
+		name, updated := resolveSetupName(account, email, orgID, it.session, proxy)
 		if !transport.ValidAccount(name) {
 			u.println(render.Bad(fmt.Sprintf("Cookie %d not saved: bad account name.", i+1), p, u.color, u.width)...)
 			continue
+		}
+		if email != "" {
+			if updated {
+				u.println(render.OK("Existing account updated: "+email, p, u.color))
+			} else {
+				u.println(render.OK("Account: "+email, p, u.color))
+			}
 		}
 		content := it.session
 		if it.clearance != "" {
@@ -472,8 +550,16 @@ func setupWithIO(account, proxy string, u *setupIO) error {
 		// The cookie just validated read-only: clear any old
 		// invalid mark so the pool readmits this account now.
 		accounts.MarkHealth(name, accounts.HealthOK, "", "", time.Now())
+		if email != "" {
+			accounts.SetEmail(name, email)
+		}
 		saved++
 		savedNames = append(savedNames, name)
+		if email != "" {
+			savedLabels = append(savedLabels, email)
+		} else {
+			savedLabels = append(savedLabels, name)
+		}
 		if account != "" {
 			break
 		}
@@ -492,7 +578,7 @@ func setupWithIO(account, proxy string, u *setupIO) error {
 	}
 	u.println(render.OK("Setup complete.", p, u.color))
 	u.println(render.Panel([][2]string{
-		{"Account", strings.Join(savedNames, ", ")},
+		{"Account", strings.Join(savedLabels, ", ")},
 		{"Proxy", proxyShown},
 		{"WARP", transport.WarpStatus()},
 		{"Chat", SelfCmd() + " --account " + savedNames[0]},

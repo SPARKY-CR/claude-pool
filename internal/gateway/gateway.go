@@ -267,12 +267,13 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	}
 	type accountUsage struct {
 		Account string `json:"account"`
+		Email   string `json:"email,omitempty"`
 		Windows []any  `json:"windows,omitempty"`
 		Error   string `json:"error,omitempty"`
 	}
 	var out []accountUsage
 	for _, account := range transport.ListAccounts() {
-		entry := accountUsage{Account: account}
+		entry := accountUsage{Account: account, Email: accounts.EmailOf(account)}
 		ctx, cancel := s.withShortTimeout(r.Context())
 		windows, err := s.Runner.Usage(ctx, account)
 		cancel()
@@ -615,7 +616,7 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 				}
 				return outcome{}, &transport.Error{
 					Status: 401,
-					Msg:    "All pooled accounts are invalid or expired. Run claude accounts, then claude setup --account <name> with a fresh sessionKey.",
+					Msg:    "All pooled accounts are invalid or expired. Run claude accounts, then claude setup with a fresh sessionKey.",
 				}
 			}
 			name, reset := pool.EarliestReset()

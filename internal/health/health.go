@@ -36,6 +36,7 @@ type Window struct {
 // Result is one account's health picture.
 type Result struct {
 	Account      string   `json:"account"`
+	Email        string   `json:"email,omitempty"`
 	Status       string   `json:"status"` // ok|invalid|limited|cloudflare|network
 	Reason       string   `json:"reason,omitempty"`
 	DefaultModel string   `json:"default_model,omitempty"`
@@ -131,7 +132,8 @@ func RealProbe(proxy string) Probe {
 		}
 		// Bootstrap proves the session fully and gives the exact
 		// default model Claude itself selected for this account.
-		models, err := client.Models(ctx, org)
+		email, models, err := client.Bootstrap(ctx, org)
+		res.Email = email
 		if err != nil {
 			res.Status, res.Reason = Classify(err)
 			return res
@@ -194,6 +196,9 @@ func RealProbe(proxy string) Probe {
 // own success/failure in config. The newest of each wins.
 func Enrich(res Result, records []limits.Record) Result {
 	st := accounts.HealthOf(res.Account)
+	if res.Email == "" {
+		res.Email = accounts.EmailOf(res.Account)
+	}
 	res.LastSuccess = st.LastSuccess
 	res.LastFailure = st.LastFailure
 	if res.DefaultModel == "" {
@@ -249,6 +254,9 @@ func Check(ctx context.Context, probe Probe, account string, records []limits.Re
 			res.Reason = "network or upstream error"
 		}
 	}
+	if res.Email != "" {
+		accounts.SetEmail(account, res.Email)
+	}
 	res.Previous = accounts.MarkHealth(account, res.Status, res.Reason,
 		res.DefaultModel, time.Unix(res.CheckedAt, 0))
 	return Enrich(res, records)
@@ -287,7 +295,7 @@ func Cached(names []string, records []limits.Record) []Result {
 	for _, name := range names {
 		st := accounts.HealthOf(name)
 		res := Result{
-			Account: name, Status: st.Status, Reason: st.Reason,
+			Account: name, Email: accounts.EmailOf(name), Status: st.Status, Reason: st.Reason,
 			DefaultModel: st.DefaultModel, CheckedAt: st.CheckedAt,
 		}
 		out = append(out, Enrich(res, records))

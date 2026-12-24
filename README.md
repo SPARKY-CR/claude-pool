@@ -104,14 +104,20 @@ switch and you only see the result.
 
 - `/pool list`, `/pool order <names...>`, `/pool quiet on|off`, `/pool on|off`
 - `/autoswitch on|off`
-- Save at least two accounts with `setup` for rotation.
+- Save at least two accounts with `setup` for rotation. Setup never
+  asks for an account name: it reads the account email from Claude,
+  saves under an email-derived safe name, shows the email in
+  `accounts`/`serve`, and re-running setup with the same email
+  updates that account instead of duplicating it. Legacy named
+  accounts keep working and learn their email on the next check.
+  Emails stay in the private local config/backup and are masked in logs.
 - `claude accounts` (or `claude health`) validates every pooled
   account read-only (organizations + bootstrap; no chat quota) and
   prints status (`ok`, `invalid`, `limited`, `cloudflare`,
   `network`), default model, known limit windows and last
   success/failure. `--json` for scripts, `--account <name>` for one.
   An `invalid` account is skipped by the pool until a later check
-  finds it valid again; fix it with `claude setup --account <name>`.
+  finds it valid again; fix it with `claude setup`.
 
 ## Controls inside the tool
 
@@ -473,11 +479,11 @@ default; direct behavior is unchanged without it.
 ```sh
 pip install curl_cffi
 python3 lib/impersonate_proxy.py        # 127.0.0.1:8790, keep running
-./claude setup --account test --impersonate http://127.0.0.1:8790
+./claude setup --impersonate http://127.0.0.1:8790
 ./claude serve --impersonate http://127.0.0.1:8790
 ```
 
-Chat works the same way: `./claude --account test --impersonate
+Chat works the same way: `./claude --impersonate
 http://127.0.0.1:8790`. Instead of the flag you can set
 `CLAUDE_IMPERSONATE_URL=http://127.0.0.1:8790` or
 `impersonate_url=http://127.0.0.1:8790` in `~/.claude_cli.conf`;

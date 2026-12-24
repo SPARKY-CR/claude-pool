@@ -8,6 +8,7 @@ import (
 	"os"
 	"time"
 
+	accountmeta "claude/internal/accounts"
 	"claude/internal/config"
 	"claude/internal/render"
 	"claude/internal/term"
@@ -48,6 +49,14 @@ func Serve(host, port, apiKey, proxy string) error {
 		keyNote = "new key, saved in ~/.claude_api_key"
 	}
 	gw := New(apiKey, proxy)
+	accountRows := make([][2]string, 0, len(accounts))
+	for _, name := range accounts {
+		label := accountmeta.EmailOf(name)
+		if label == "" {
+			label = name
+		}
+		accountRows = append(accountRows, [2]string{"Account", label})
+	}
 	rows := [][2]string{
 		{"Address", "http://" + addr},
 		{"OpenAI API", "http://" + addr + "/v1"},
@@ -58,6 +67,7 @@ func Serve(host, port, apiKey, proxy string) error {
 		{"Health", "http://" + addr + "/health (deep: sidecar + account health)"},
 		{"Check", "GET /v1/accounts (auth)"},
 	}
+	rows = append(rows, accountRows...)
 	if imp := gw.impersonateURL(); imp != "" {
 		rows = append(rows, [2]string{"Sidecar", imp + " (auto, health-checked)"})
 	} else {

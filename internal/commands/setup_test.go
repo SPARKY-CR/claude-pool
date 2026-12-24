@@ -4,7 +4,17 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+
+	"claude/internal/accounts"
+	"claude/internal/config"
+	"claude/internal/transport"
 )
+
+func writeTestAccount(name, session string) error {
+	return config.WritePrivate(transport.AccountFile(name), []byte(session))
+}
+func setTestEmail(name, email string) { accounts.SetEmail(name, email) }
+
 
 func fakeIO(hidden, visible []string) (*setupIO, *bytes.Buffer, *[]string) {
 	out := &bytes.Buffer{}
@@ -98,5 +108,32 @@ func TestSetupBadProxy(t *testing.T) {
 	}
 	if !strings.Contains(s, "Bad proxy address") {
 		t.Fatalf("unclear error:\n%s", s)
+	}
+}
+
+func TestResolveSetupNameEmailDuplicateAndCollision(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	// Legacy account with known email: duplicate updates it.
+	if err := writeTestAccount("test", "old-session"); err != nil {
+		t.Fatal(err)
+	}
+	setTestEmail("test", "alice@example.com")
+	name, updated := resolveSetupName("", "alice@example.com", "org-1", "new-session", "")
+	if name != "test" || !updated {
+		t.Fatalf("duplicate = %q updated=%v", name, updated)
+	}
+	// New email gets email-derived name, no prompt involved.
+	name, updated = resolveSetupName("", "bob@example.com", "org-2", "bob-session", "")
+	if name != "bob_example_com" || updated {
+		t.Fatalf("new = %q updated=%v", name, updated)
+	}
+	// Collision with unknown different account never overwrites.
+	if err := writeTestAccount("carol_example_com", "other-session"); err != nil {
+		t.Fatal(err)
+	}
+	setTestEmail("carol_example_com", "someone-else@example.com")
+	name, updated = resolveSetupName("", "carol@example.com", "org-3", "carol-session", "")
+	if name == "carol_example_com" || updated {
+		t.Fatalf("collision = %q updated=%v", name, updated)
 	}
 }

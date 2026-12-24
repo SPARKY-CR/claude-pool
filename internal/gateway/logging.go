@@ -30,7 +30,7 @@ import (
 // conv_create / conv_reuse (why a web chat was
 // created or reused), session (affinity outcome), startup.
 //
-// Never logged: content, prompts, cookies, keys, tokens, raw
+// Account emails are masked. Never logged: content, prompts, cookies, keys, tokens, raw
 // organization/conversation ids. Sessions appear as short hashes;
 // error messages are masked and truncated. Disable everything with
 // CLAUDE_REQUEST_LOG=off or request_log=off in config; disable only
@@ -292,6 +292,9 @@ func (s *Server) logEvent(info *reqLogInfo, event string, kv ...any) {
 		b.WriteString("=")
 		switch v := kv[i+1].(type) {
 		case string:
+			if key == "account" {
+				v = transport.MaskAccountForLog(v, config.Get("account_email_"+v))
+			}
 			b.WriteString(logField(v))
 		case bool:
 			fmt.Fprintf(&b, "%t", v)

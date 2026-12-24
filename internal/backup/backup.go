@@ -27,6 +27,7 @@ const Iterations = 600000
 
 type Account struct {
 	Name      string `json:"name"`
+	Email     string `json:"email,omitempty"`
 	Session   string `json:"session"`
 	Clearance string `json:"clearance,omitempty"`
 }
@@ -86,7 +87,7 @@ func Collect() (Payload, error) {
 		if s == "" {
 			continue
 		}
-		p.Accounts = append(p.Accounts, Account{n, s, c})
+		p.Accounts = append(p.Accounts, Account{Name: n, Email: transport.NormalizeEmail(config.Get("account_email_" + n)), Session: s, Clearance: c})
 	}
 	if len(p.Accounts) == 0 {
 		return Payload{}, errors.New("no valid accounts saved")
@@ -187,7 +188,14 @@ func Decrypt(data []byte, passphrase string) (Payload, error) {
 		return Payload{}, errors.New("too many accounts in backup")
 	}
 	seen := map[string]bool{}
-	for _, a := range p.Accounts {
+	seenEmail := map[string]bool{}
+	for i := range p.Accounts {
+		a := &p.Accounts[i]
+		a.Email = transport.NormalizeEmail(a.Email)
+		if a.Email != "" && seenEmail[a.Email] {
+			return Payload{}, errors.New("corrupt backup account entry")
+		}
+		seenEmail[a.Email] = true
 		if !transport.ValidAccount(a.Name) || a.Session == "" || seen[a.Name] ||
 			len(a.Session) > 4096 || len(a.Clearance) > 4096 ||
 			strings.ContainsAny(a.Session+a.Clearance, " \t\r\n;") {
@@ -246,12 +254,23 @@ func Apply(p Payload, mode string, validate func(Account) error) (saved, skipped
 		}
 	}
 	for _, a := range valid {
+		if a.Email != "" {
+			for _, existing := range transport.ListAccounts() {
+				if transport.NormalizeEmail(config.Get("account_email_"+existing)) == a.Email {
+					a.Name = existing
+					break
+				}
+			}
+		}
 		content := a.Session
 		if a.Clearance != "" {
 			content = "sessionKey=" + a.Session + "\ncf_clearance=" + a.Clearance + "\n"
 		}
 		if err := config.WritePrivate(transport.AccountFile(a.Name), []byte(content)); err != nil {
 			return saved, skipped, err
+		}
+		if a.Email != "" {
+			config.Set("account_email_"+a.Name, a.Email)
 		}
 		saved = append(saved, a.Name)
 	}

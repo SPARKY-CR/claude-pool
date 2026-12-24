@@ -40,6 +40,9 @@ type ModelInfo struct {
 func (m ModelInfo) Available() bool { return m.InChatSelector && !m.Disabled }
 
 type bootstrapModels struct {
+	Account struct {
+		EmailAddress string `json:"email_address"`
+	} `json:"account"`
 	Available struct {
 		Models []struct {
 			ModelID     string `json:"model_id"`
@@ -137,29 +140,44 @@ func ParseBootstrapModels(data []byte) ([]ModelInfo, error) {
 	return out, nil
 }
 
-// Models fetches the live model catalog for this account from the
-// same bootstrap payload the claude.ai web app loads. Read-only.
-func (c *Client) Models(ctx context.Context, org string) ([]ModelInfo, error) {
+// Bootstrap fetches account email plus the live model catalog from
+// the same payload the claude.ai web app loads. Read-only.
+func (c *Client) Bootstrap(ctx context.Context, org string) (string, []ModelInfo, error) {
 	path := "/edge-api/bootstrap/" + url.PathEscape(org) +
 		"/app_start?statsig_hashing_algorithm=djb2&growthbook_format=sdk" +
 		"&cache_bust=1&include_system_prompts=false"
 	resp, err := c.do(ctx, "GET", path, "application/json", nil)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	defer resp.Body.Close()
 	var raw json.RawMessage
 	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	models, err := ParseBootstrapModels(raw)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	if len(models) == 0 {
-		return nil, &Error{Msg: "Claude returned no models in its bootstrap payload."}
+		return "", nil, &Error{Msg: "Claude returned no models in its bootstrap payload."}
 	}
-	return models, nil
+	return ParseBootstrapEmail(raw), models, nil
+}
+
+// ParseBootstrapEmail extracts account.email_address, normalized.
+func ParseBootstrapEmail(data []byte) string {
+	var boot bootstrapModels
+	if err := json.Unmarshal(data, &boot); err != nil {
+		return ""
+	}
+	return NormalizeEmail(boot.Account.EmailAddress)
+}
+
+// Models fetches only the live model catalog. Read-only.
+func (c *Client) Models(ctx context.Context, org string) ([]ModelInfo, error) {
+	_, models, err := c.Bootstrap(ctx, org)
+	return models, err
 }
 
 // DisplayNameOrID is a small helper for UIs.

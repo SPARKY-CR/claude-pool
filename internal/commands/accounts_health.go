@@ -22,7 +22,7 @@ import (
 //
 // Status is ok | invalid | limited | cloudflare | network. An
 // invalid account is skipped by the pool until a later check
-// finds it valid again. No cookie or account identity is printed.
+// finds it valid again. Email is shown locally; no cookie is printed.
 func AccountsHealth(args []string, account, proxy string) error {
 	jsonOut := false
 	for i := 0; i < len(args); i++ {
@@ -75,6 +75,7 @@ func AccountsHealth(args []string, account, proxy string) error {
 	if render.Width() < 100 {
 		for _, r := range results {
 			fmt.Printf("%s  %s\n", r.Account, r.Status)
+			fmt.Printf("  email   %s\n", orDash(r.Email))
 			fmt.Printf("  model   %s\n", orDash(r.DefaultModel))
 			fmt.Printf("  limits  %s\n", windowsText(r.Windows))
 			fmt.Printf("  success %s   failure %s\n", timeText(r.LastSuccess), timeText(r.LastFailure))
@@ -89,6 +90,9 @@ func AccountsHealth(args []string, account, proxy string) error {
 			fmt.Printf("%-14s %-11s %-24s %-28s %-17s %s\n",
 				trunc(r.Account, 14), r.Status, orDash(trunc(r.DefaultModel, 24)),
 				trunc(windowsText(r.Windows), 28), timeText(r.LastSuccess), timeText(r.LastFailure))
+			if r.Email != "" {
+				fmt.Printf("%-14s email %s\n", "", r.Email)
+			}
 			if r.Reason != "" && r.Status != "ok" {
 				fmt.Printf("%-14s %s\n", "", r.Reason)
 			}
@@ -107,7 +111,7 @@ func AccountsHealth(args []string, account, proxy string) error {
 	}
 	if summary["invalid"] > 0 {
 		fmt.Println("Invalid accounts are skipped by the pool until a check finds them valid again.")
-		fmt.Println("Fix one with: " + SelfCmd() + " setup --account <name>")
+		fmt.Println("Fix one with: " + SelfCmd() + " setup")
 	}
 	return nil
 }

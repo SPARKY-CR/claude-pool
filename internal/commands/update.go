@@ -17,9 +17,9 @@ import (
 )
 
 const (
-	repoSlug     = "SPARKY-CR/claude-pool"
-	installerURL = "https://raw.githubusercontent.com/" + repoSlug + "/main/install.sh"
-	releaseAPI   = "https://api.github.com/repos/" + repoSlug + "/releases/latest"
+	repoSlug        = "SPARKY-CR/claude-pool"
+	installerURLFmt = "https://raw.githubusercontent.com/" + repoSlug + "/%s/install.sh" // pinned to release tag, never main (audit M1)
+	releaseAPI      = "https://api.github.com/repos/" + repoSlug + "/releases/latest"
 )
 
 // Update: claude update [--check]
@@ -60,7 +60,7 @@ func Update(current string, args []string) error {
 		return fmt.Errorf("could not find this binary's folder; reinstall with the one-line installer from the README")
 	}
 	fmt.Printf("[2/3] Downloading installer and updating in %s ...\n", dir)
-	script, err := downloadText(installerURL)
+	script, err := downloadText(fmt.Sprintf(installerURLFmt, latest))
 	if err != nil {
 		return fmt.Errorf("could not download installer (%v); retry, or use the one-line install command from the README", err)
 	}

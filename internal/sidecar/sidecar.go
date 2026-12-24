@@ -30,9 +30,9 @@ func InstallHint() string {
 	if os.Getenv("PREFIX") != "" || fileExists("/data/data/com.termux") {
 		// Android/Termux: curl_cffi ships no stable Android wheel;
 		// the beta (--pre) build is the supported route.
-		return "pkg install python && pip install --pre curl_cffi"
+		return "pkg install python && pip install 'curl_cffi==0.13.0'"
 	}
-	return "pip install curl_cffi"
+	return "pip install 'curl_cffi==0.13.0'"
 }
 
 func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }

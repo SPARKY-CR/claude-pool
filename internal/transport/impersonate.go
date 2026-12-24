@@ -80,6 +80,25 @@ func ValidImpersonateURL(raw string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// sidecarClient is shared by every sidecar request (C-03). A
+// fresh http.Transport per request was never closed, so each
+// keep-alive connection pinned its read/write goroutines and a
+// file descriptor forever; in serve mode they grew without
+// bound. One pooled transport reuses connections to the (at
+// most two: normal + WARP) loopback sidecars and reaps idle
+// ones. No ResponseHeaderTimeout/Client.Timeout here: streaming
+// replies are idle-bounded in Stream and non-streaming calls are
+// total-bounded in do(), and a header cap here would kill a slow
+// first token that those bounds would allow.
+var sidecarTransport = &http.Transport{
+	DialContext:         (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
+	IdleConnTimeout:     90 * time.Second,
+	MaxIdleConns:        8,
+	MaxIdleConnsPerHost: 4,
+}
+
+var sidecarClient = &http.Client{Transport: sidecarTransport}
+
 type forwardRequest struct {
 	Method  string            `json:"method"`
 	URL     string            `json:"url"`
@@ -119,10 +138,7 @@ func (c *Client) doViaSidecarURL(ctx context.Context, method, target string, hea
 	if c.ImpersonateToken != "" {
 		req.Header.Set("X-Impersonate-Token", c.ImpersonateToken)
 	}
-	hc := &http.Client{Transport: &http.Transport{
-		DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
-	}}
-	resp, err := hc.Do(req)
+	resp, err := sidecarClient.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			// Client disconnect or upstream timeout: closing the

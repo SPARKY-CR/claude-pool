@@ -146,6 +146,8 @@ func (c *Client) Bootstrap(ctx context.Context, org string) (string, []ModelInfo
 	path := "/edge-api/bootstrap/" + url.PathEscape(org) +
 		"/app_start?statsig_hashing_algorithm=djb2&growthbook_format=sdk" +
 		"&cache_bust=1&include_system_prompts=false"
+	ctx, cancel := nonStreamCtx(ctx)
+	defer cancel()
 	resp, err := c.do(ctx, "GET", path, "application/json", nil)
 	if err != nil {
 		return "", nil, err
@@ -153,6 +155,9 @@ func (c *Client) Bootstrap(ctx context.Context, org string) (string, []ModelInfo
 	defer resp.Body.Close()
 	var raw json.RawMessage
 	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		if ctx.Err() != nil {
+			return "", nil, ctx.Err()
+		}
 		return "", nil, err
 	}
 	models, err := ParseBootstrapModels(raw)

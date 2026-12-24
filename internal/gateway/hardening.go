@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"crypto/subtle"
 	"io"
 	"net/http"
 	"os"
@@ -208,6 +209,13 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 			status = "degraded"
 			code = http.StatusServiceUnavailable
 		}
+	}
+	// Unauthenticated callers get status only (audit L1); account
+	// names/health require the API key.
+	got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if s.APIKey == "" || subtle.ConstantTimeCompare([]byte(got), []byte(s.APIKey)) != 1 {
+		writeJSON(w, code, map[string]any{"status": status})
+		return
 	}
 	writeJSON(w, code, map[string]any{
 		"status":         status,

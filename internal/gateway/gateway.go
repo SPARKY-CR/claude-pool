@@ -352,11 +352,38 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 		info.modelRequested = "-"
 	}
 	queueStart := time.Now()
-	unlock, err := s.lockSession(ctx, sessionStoreKey(req))
-	if err != nil {
-		return outcome{}, err
+	// Serialize on the matched session's key, not only this
+	// request's store key: matching scans every stored session,
+	// so a conversation stored under another key (system text
+	// changed, X-Session-Id present on only some requests) must
+	// still take the same lock as its other requests. Peek the
+	// match, lock that key, then re-check under the lock; if a
+	// different session became the match meanwhile, release and
+	// retry on its key (one lock held at a time, bounded).
+	lockKey := sessionStoreKey(req)
+	var unlock func()
+	for attempt := 0; ; attempt++ {
+		s.mu.Lock()
+		if m := s.matchSessionLocked(req); m.key != "" {
+			lockKey = m.key
+		}
+		s.mu.Unlock()
+		var err error
+		unlock, err = s.lockSession(ctx, lockKey)
+		if err != nil {
+			return outcome{}, err
+		}
+		s.mu.Lock()
+		m := s.matchSessionLocked(req)
+		s.mu.Unlock()
+		if m.key == "" || m.key == lockKey || attempt >= 3 {
+			break
+		}
+		unlock()
+		lockKey = m.key
 	}
 	defer unlock()
+	info.session = sessionHashShort(lockKey)
 	info.queueMs = time.Since(queueStart).Milliseconds()
 	if d := s.upstreamTimeout(); d > 0 {
 		var cancel context.CancelFunc
@@ -395,17 +422,10 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 	// and resolve retrieval. No network calls under s.mu.
 	s.mu.Lock()
 	match := s.matchSessionLocked(req)
-	var sess *gwSession
-	if match.sess != nil {
-		cp := *match.sess
-		if match.sess.Convs != nil {
-			cp.Convs = make(map[string]string, len(match.sess.Convs))
-			for a, c := range match.sess.Convs {
-				cp.Convs[a] = c
-			}
-		}
-		sess = &cp
-	}
+	// Deep copy (Convs AND Parents/slices): sharing the stored
+	// Parents map raced with forgetConv's delete and could abort
+	// the process with a concurrent map read/write fatal.
+	sess := cloneSession(match.sess)
 	hadStored := s.sessions[sessionStoreKey(req)] != nil
 	var delta, prior []Turn
 	if sess != nil {
@@ -462,8 +482,14 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 
 	tried := map[string]bool{}
 	revalidated := map[string]bool{}
-	var authErr error
-	convGone := false // pinned conversation vanished; retry same account fresh
+	// Failure classes are tracked separately: the billed
+	// official fallback is only for auth/blocked on EVERY
+	// account. A 5xx/network error or any rate limit must never
+	// reach it (see official.go contract).
+	var authErr error      // 401/403 only
+	var transientErr error // status 0 / 5xx
+	sawRateLimit := false  // any 429 attempt this request
+	convGone := false      // pinned conversation vanished; retry same account fresh
 	for {
 		if ctx.Err() != nil {
 			return outcome{}, ctx.Err()
@@ -611,41 +637,54 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 			if cleared {
 				continue
 			}
-			if authErr != nil {
-				if s.officialReady() {
-					s.logEvent(info, "pool_decision",
-						"account", "official", "reason", "auth_blocked",
-						"attempt", attempt)
-					return s.officialOutcome(ctx, req, onText)
-				}
-				return outcome{}, authErr
-			}
-			// Every untried account benched as invalid is an
-			// auth problem, not a rate limit: say so plainly.
-			allInvalid := false
+			// Classify the untried accounts. The billed
+			// official fallback fires only when every account
+			// is auth-failed or invalid: any rate limit (tried
+			// 429 or an untried limited mark) answers 429 with
+			// Retry-After, and any transient 5xx/network
+			// failure answers that error -- neither is billed.
+			untriedLimited, untriedInvalid, untriedOther := false, false, false
 			for _, cand := range pool.Order() {
 				if tried[cand] {
 					continue
 				}
-				if accounts.IsInvalid(cand) {
-					allInvalid = true
-				} else {
-					allInvalid = false
-					break
+				switch {
+				case accounts.LimitedUntil(cand) > time.Now().Unix():
+					untriedLimited = true
+				case accounts.IsInvalid(cand):
+					untriedInvalid = true
+				default:
+					untriedOther = true
 				}
 			}
-			if allInvalid {
+			rateLimited := sawRateLimit || untriedLimited
+			if !rateLimited && transientErr == nil && !untriedOther &&
+				(authErr != nil || untriedInvalid) {
 				if s.officialReady() {
+					reason := "all_invalid"
+					if authErr != nil {
+						reason = "auth_blocked"
+					}
 					s.logEvent(info, "pool_decision",
-						"account", "official", "reason", "all_invalid",
+						"account", "official", "reason", reason,
 						"attempt", attempt)
 					return s.officialOutcome(ctx, req, onText)
+				}
+				if authErr != nil {
+					return outcome{}, authErr
 				}
 				return outcome{}, &transport.Error{
 					Status: 401,
 					Msg:    "All pooled accounts are invalid or expired. Run claude accounts, then claude setup with a fresh sessionKey.",
 				}
 			}
+			if !rateLimited && transientErr != nil {
+				return outcome{}, transientErr
+			}
+			if !rateLimited && authErr != nil {
+				return outcome{}, authErr
+			}
+			// Rate-limited: fall through to the 429 answer.
 			name, reset := pool.EarliestReset()
 			source := "-"
 			if name != "" {
@@ -944,6 +983,7 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 			if errors.As(runErr, &te) && !streamed {
 				switch {
 				case te.Status == 429:
+					sawRateLimit = true
 					if shortRateLimit(te) {
 						// Burst limit: fail over without marking
 						// the account limited (Retry-After 0/short
@@ -968,8 +1008,10 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 					// Account-local failure (bad cookie file,
 					// proxy/sidecar down, upstream 5xx): try
 					// the next pool account instead of dying.
-					if authErr == nil {
-						authErr = runErr
+					// Transient, not auth: never the billed
+					// official fallback.
+					if transientErr == nil {
+						transientErr = runErr
 					}
 					continue
 				case te.Status == 401 || te.Status == 403:
@@ -1013,19 +1055,31 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 			}
 			s.saveSessionsLocked()
 		} else {
+			preserveKey := ""
+			if sess != nil {
+				preserveKey = sess.Key
+			}
 			if rotate && !convGone {
 				rotations++
 				turnsAtRotation = len(req.Turns) + 1
-				// Index the rotated-out older turns for later retrieval.
+				// Index the rotated-out older turns for later
+				// retrieval, under the session's own key (the
+				// key retrieval looks up), not this request's
+				// store key.
 				older := prior
 				if len(prior) > recentTailTurns {
 					older = prior[:len(prior)-recentTailTurns]
 				}
-				s.indexRotatedLocked(sessionStoreKey(req), older)
+				memKey := sessionStoreKey(req)
+				if preserveKey != "" {
+					memKey = preserveKey
+				}
+				s.indexRotatedLocked(memKey, older)
 			}
 			if res.ConvID != "" {
 				s.storeSessionLocked(req, account, res.ConvID, res,
-					estTokens, rotations, turnsAtRotation, retrievedIDs)
+					estTokens, rotations, turnsAtRotation, retrievedIDs,
+					preserveKey, rotate && !convGone)
 			} else {
 				s.saveSessionsLocked()
 			}

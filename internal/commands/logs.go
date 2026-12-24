@@ -34,9 +34,9 @@ func Logs(tail int, follow bool) error {
 		}
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "Gateway log: %s (last %d lines%s)\n", path, len(lines), map[bool]string{true: ", following - Ctrl+C stops", false: ""}[follow])
+	fmt.Fprintf(os.Stderr, "Gateway log: %s (last %d lines%s)\n", disp(path), len(lines), map[bool]string{true: ", following - Ctrl+C stops", false: ""}[follow])
 	for _, line := range lines {
-		fmt.Println(line)
+		fmt.Println(disp(line))
 	}
 	if !follow {
 		return nil
@@ -96,6 +96,7 @@ func followLog(path string, out io.Writer, stop <-chan struct{}) error {
 	}
 	writer := bufio.NewWriter(out)
 	defer writer.Flush()
+	pending := "" // partial line carried across polls
 	for {
 		select {
 		case <-stop:
@@ -117,8 +118,18 @@ func followLog(path string, out io.Writer, stop <-chan struct{}) error {
 			continue
 		}
 		if _, err := f.Seek(offset, io.SeekStart); err == nil {
-			n, _ := io.Copy(writer, f)
-			offset += n
+			data, _ := io.ReadAll(f)
+			offset += int64(len(data))
+			pending += string(data)
+			for {
+				i := strings.IndexByte(pending, '\n')
+				if i < 0 {
+					break
+				}
+				// Log lines are untrusted display text.
+				fmt.Fprintln(writer, disp(strings.TrimSuffix(pending[:i], "\r")))
+				pending = pending[i+1:]
+			}
 			writer.Flush()
 		}
 		f.Close()

@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -104,7 +105,7 @@ func Collect() (Payload, error) {
 			}
 			switch k {
 			case "pool", "pool_order", "pool_quiet", "autoswitch", "style", "theme",
-				"think", "effort", "model", "project_mode", "semantic_summary",
+				"think", "effort", "model", "semantic_summary",
 				"rotation_threshold_tokens":
 			default:
 				continue
@@ -208,10 +209,13 @@ func Decrypt(data []byte, passphrase string) (Payload, error) {
 	}
 	// Allowlist: only harmless settings may be restored. Paths,
 	// URLs, fallback and logging switches are never imported.
+	// project_mode is deliberately absent: Claude Projects mode
+	// defaults off and must be enabled explicitly on each device,
+	// never silently turned on by restoring a backup.
 	allowed := map[string]bool{
 		"pool": true, "pool_order": true, "pool_quiet": true, "autoswitch": true,
 		"style": true, "theme": true, "think": true, "effort": true, "model": true,
-		"project_mode": true, "semantic_summary": true, "rotation_threshold_tokens": true,
+		"semantic_summary": true, "rotation_threshold_tokens": true,
 	}
 	for k, v := range p.Config {
 		if !allowed[k] || strings.ContainsAny(v, "\r\n") || len(v) > 512 {
@@ -254,23 +258,22 @@ func Apply(p Payload, mode string, validate func(Account) error) (saved, skipped
 		}
 	}
 	for _, a := range valid {
-		if a.Email != "" {
-			for _, existing := range transport.ListAccounts() {
-				if transport.NormalizeEmail(config.Get("account_email_"+existing)) == a.Email {
-					a.Name = existing
-					break
-				}
-			}
-		}
+		a.Name = restoreName(a, mode, saved)
 		content := a.Session
 		if a.Clearance != "" {
 			content = "sessionKey=" + a.Session + "\ncf_clearance=" + a.Clearance + "\n"
 		}
+		// Cookies are stored plaintext in a 0600 file (see the
+		// warning shown by setup/restore): WritePrivate keeps the
+		// mode private, but anyone with access to this user
+		// account or an unencrypted disk image can read them.
 		if err := config.WritePrivate(transport.AccountFile(a.Name), []byte(content)); err != nil {
 			return saved, skipped, err
 		}
 		if a.Email != "" {
-			config.Set("account_email_"+a.Name, a.Email)
+			if err := config.Set("account_email_"+a.Name, a.Email); err != nil {
+				return saved, skipped, err
+			}
 		}
 		saved = append(saved, a.Name)
 	}
@@ -287,6 +290,9 @@ func Apply(p Payload, mode string, validate func(Account) error) (saved, skipped
 		sort.Strings(keys)
 		changes := map[string]string{}
 		for _, k := range keys {
+			if k == "project_mode" {
+				continue // defaults off; explicit opt-in only
+			}
 			changes[k] = p.Config[k]
 		}
 		if err := config.SetMany(changes); err != nil {
@@ -294,4 +300,53 @@ func Apply(p Payload, mode string, validate func(Account) error) (saved, skipped
 		}
 	}
 	return saved, skipped, nil
+}
+
+// restoreName picks the local name for a restored account. An
+// existing account with the same email is updated in place. In
+// merge mode a name that already belongs to a different (or
+// unknown) account is never overwritten: the restored account is
+// saved under its email-derived name, with a hash suffix or counter
+// if that is taken too. Replace mode keeps the backup name, as the
+// user explicitly chose to replace local accounts.
+func restoreName(a Account, mode string, alreadySaved []string) string {
+	existing := transport.ListAccounts()
+	if a.Email != "" {
+		for _, name := range existing {
+			if transport.NormalizeEmail(config.Get("account_email_"+name)) == a.Email {
+				return name
+			}
+		}
+	}
+	if mode != "merge" {
+		return a.Name
+	}
+	taken := map[string]bool{}
+	for _, name := range existing {
+		taken[name] = true
+	}
+	for _, name := range alreadySaved {
+		taken[name] = true
+	}
+	if !taken[a.Name] {
+		return a.Name
+	}
+	candidate := transport.AccountNameForEmail(a.Email)
+	if candidate == "" {
+		candidate = a.Name + "_restored"
+	}
+	if !taken[candidate] {
+		return candidate
+	}
+	if a.Email != "" {
+		if c := candidate + "_" + transport.EmailHashSuffix(a.Email); !taken[c] {
+			return c
+		}
+	}
+	for i := 2; ; i++ {
+		c := candidate + "_" + strconv.Itoa(i)
+		if !taken[c] {
+			return c
+		}
+	}
 }

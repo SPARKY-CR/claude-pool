@@ -71,7 +71,7 @@ func Serve(host, port, apiKey, proxy string) error {
 	if imp := gw.impersonateURL(); imp != "" {
 		rows = append(rows, [2]string{"Sidecar", imp + " (auto, health-checked)"})
 	} else {
-		rows = append(rows, [2]string{"Sidecar", "off (direct; enable: pip install curl_cffi)"})
+		rows = append(rows, [2]string{"Sidecar", "off (direct; enable: pip install 'curl_cffi==0.13.0')"})
 	}
 	rows = append(rows, [2]string{"WARP", transport.WarpStatus()})
 	model := config.Get("model")
@@ -101,7 +101,7 @@ func Serve(host, port, apiKey, proxy string) error {
 	}
 	fmt.Println("  Listening. Ctrl+C to stop. Point your agent at the OpenAI API above.")
 	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
-		fmt.Println("  Warning: bound beyond localhost. Anyone with the key can use your accounts.")
+		fmt.Println("  Warning: bound beyond localhost over plain HTTP. The API key and all prompts/replies travel unencrypted and can be sniffed; anyone with the key can use your accounts. Use a TLS reverse proxy or SSH tunnel.")
 	}
 	// Keep the model catalog fresh from Claude itself so a newly
 	// released model appears without a restart or code change.

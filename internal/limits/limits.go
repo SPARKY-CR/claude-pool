@@ -436,7 +436,12 @@ func (p *Pacer) initLocked() {
 		p.Min = 0
 	}
 	if p.Max < p.Initial {
-		p.Max = 60 * time.Second
+		// Never leave Max below Initial (an Initial above
+		// 60s used to end up with Max=60s < Initial).
+		p.Max = p.Initial
+		if p.Max < 60*time.Second {
+			p.Max = 60 * time.Second
+		}
 	}
 }
 
@@ -469,6 +474,34 @@ func (p *Pacer) Spacings() map[string]float64 {
 	return out
 }
 
+// nextSlotLocked computes the earliest next send slot. Both
+// bases count: the last success AND the last reserved slot.
+// Using the success alone once one existed handed concurrent
+// requests the same slot (the reservation Wait had just made
+// was ignored), firing them together into the burst limiter.
+// Caller holds p.mu and has called initLocked.
+func (p *Pacer) nextSlotLocked(account string, now time.Time) time.Time {
+	spacing := p.Initial
+	if s, ok := p.spacing[account]; ok {
+		spacing = s
+	}
+	slot := now
+	for _, base := range []time.Time{p.success[account], p.last[account]} {
+		if base.IsZero() {
+			continue
+		}
+		if earliest := base.Add(spacing); earliest.After(slot) {
+			slot = earliest
+		}
+	}
+	// Quiet cooldown: after a 429 no attempt may leave before
+	// the deadline; retries inside the window only extend it.
+	if cd, ok := p.cool[account]; ok && cd.After(slot) {
+		slot = cd
+	}
+	return slot
+}
+
 // Estimate reports how long Wait would block right now, without
 // reserving a slot. The pool uses it to prefer a ready account
 // over queueing behind a long learned spacing (live 2026-12-24:
@@ -481,25 +514,8 @@ func (p *Pacer) Estimate(account string) time.Duration {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.initLocked()
-	spacing := p.Initial
-	if s, ok := p.spacing[account]; ok {
-		spacing = s
-	}
 	now := p.now()
-	slot := now
-	base, ok := p.success[account]
-	if !ok {
-		base, ok = p.last[account]
-	}
-	if ok {
-		if earliest := base.Add(spacing); earliest.After(now) {
-			slot = earliest
-		}
-	}
-	if cd, ok := p.cool[account]; ok && cd.After(slot) {
-		slot = cd
-	}
-	return slot.Sub(now)
+	return p.nextSlotLocked(account, now).Sub(now)
 }
 
 // Wait reserves the account's next send slot and waits until it.
@@ -511,26 +527,8 @@ func (p *Pacer) Wait(ctx context.Context, account string) (time.Duration, error)
 	}
 	p.mu.Lock()
 	p.initLocked()
-	spacing := p.Initial
-	if s, ok := p.spacing[account]; ok {
-		spacing = s
-	}
 	now := p.now()
-	slot := now
-	base, ok := p.success[account]
-	if !ok {
-		base, ok = p.last[account]
-	}
-	if ok {
-		if earliest := base.Add(spacing); earliest.After(now) {
-			slot = earliest
-		}
-	}
-	// Quiet cooldown: after a 429 no attempt may leave before
-	// the deadline; retries inside the window only extend it.
-	if cd, ok := p.cool[account]; ok && cd.After(slot) {
-		slot = cd
-	}
+	slot := p.nextSlotLocked(account, now)
 	p.last[account] = slot
 	p.mu.Unlock()
 	wait := slot.Sub(now)
@@ -636,9 +634,16 @@ func (p *Pacer) Observe(account, outcome string) {
 		}
 		p.spacing[account] = next
 	case "success":
-		p.success[account] = now
+		// Never move either base backwards: a success landing
+		// while a later slot is already reserved must not
+		// erase that reservation from the queue.
+		if now.After(p.success[account]) {
+			p.success[account] = now
+		}
 		_ = cur
-		p.last[account] = now
+		if now.After(p.last[account]) {
+			p.last[account] = now
+		}
 		delete(p.limited, account)
 		p.streak[account]++
 		next := time.Duration(float64(cur) * 0.5)

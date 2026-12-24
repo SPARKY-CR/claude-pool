@@ -6,6 +6,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"claude/internal/transport"
 )
 
 type fakeProjectRunner struct {
@@ -41,6 +43,8 @@ func TestProjectModeHeadlessPrompt(t *testing.T) {
 	setupHome(t, "a1")
 	fr := &fakeProjectRunner{fakeRunner: fakeRunner{reply: "hi"}}
 	srv := testServer(fr)
+	on := true
+	srv.ProjectMode = &on
 	rec := post(t, srv, "/v1/chat/completions", projectBody, "test-key")
 	if rec.Code != 200 {
 		t.Fatalf("status %d body %s", rec.Code, rec.Body.String())
@@ -148,6 +152,8 @@ func TestProjectCacheExpires(t *testing.T) {
 	setupHome(t, "a1")
 	fr := &fakeProjectRunner{fakeRunner: fakeRunner{reply: "hi"}}
 	srv := testServer(fr)
+	on := true
+	srv.ProjectMode = &on
 	post(t, srv, "/v1/chat/completions", projectBody, "test-key")
 	// Age every cache entry past the TTL: a deleted/renamed
 	// project must be re-discovered, not trusted forever.
@@ -169,5 +175,38 @@ func TestProjectNameSplitPerHeader(t *testing.T) {
 	}
 	if !isGatewayProject("agent-gateway") || !isGatewayProject("agent-gateway-abcdef12") || isGatewayProject("my-project") {
 		t.Fatal("gateway project detection wrong")
+	}
+}
+
+// B12 regression: at the gateway-project cap a new header must
+// error (full-header fallback), never take over another header's
+// project and replace its header doc.
+func TestRegressionProjectCapDoesNotOverwriteOtherHeader(t *testing.T) {
+	atCap := []transport.Project{
+		{UUID: "p-legacy", Name: "agent-gateway"},
+		{UUID: "p-1", Name: "agent-gateway-11111111"},
+		{UUID: "p-2", Name: "agent-gateway-22222222"},
+		{UUID: "p-3", Name: "agent-gateway-33333333"},
+		{UUID: "p-user", Name: "my-own-project"},
+	}
+	// New header at the cap: error, no project selected, no create.
+	proj, create, err := decideGatewayProject(atCap, "agent-gateway-99999999", false, 4)
+	if !errors.Is(err, errProjectCap) || create || proj.UUID != "" {
+		t.Fatalf("at cap: proj=%+v create=%v err=%v, want errProjectCap", proj, create, err)
+	}
+	// Existing header at the cap still reuses its own project.
+	proj, create, err = decideGatewayProject(atCap, "agent-gateway-22222222", false, 4)
+	if err != nil || create || proj.UUID != "p-2" {
+		t.Fatalf("existing at cap: proj=%+v create=%v err=%v", proj, create, err)
+	}
+	// Legacy project holding this exact header is reused at cap.
+	proj, create, err = decideGatewayProject(atCap, "agent-gateway-99999999", true, 4)
+	if err != nil || create || proj.UUID != "p-legacy" {
+		t.Fatalf("legacy match at cap: proj=%+v create=%v err=%v", proj, create, err)
+	}
+	// Below the cap a new header creates its own project.
+	proj, create, err = decideGatewayProject(atCap[:2], "agent-gateway-99999999", false, 4)
+	if err != nil || !create || proj.UUID != "" {
+		t.Fatalf("below cap: proj=%+v create=%v err=%v, want create", proj, create, err)
 	}
 }

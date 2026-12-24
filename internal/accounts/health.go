@@ -4,6 +4,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"claude/internal/config"
 )
@@ -70,10 +71,14 @@ func MarkHealth(name, status, reason, defaultModel string, at time.Time) string 
 	if at.IsZero() {
 		at = time.Now()
 	}
-	reason = strings.Join(strings.Fields(reason), " ")
+	reason = strings.Join(strings.Fields(stripControls(reason)), " ")
 	if len(reason) > 160 {
 		reason = reason[:160]
+		for len(reason) > 0 && !utf8.ValidString(reason) {
+			reason = reason[:len(reason)-1]
+		}
 	}
+	defaultModel = strings.Join(strings.Fields(stripControls(defaultModel)), " ")
 	changes := map[string]string{
 		"health_status_" + name:     status,
 		"health_reason_" + name:     reason,
@@ -107,4 +112,19 @@ func ClearHealth(name string) {
 // IsInvalid reports whether the last check proved the cookie dead.
 func IsInvalid(name string) bool {
 	return HealthOf(name).Status == HealthInvalid
+}
+
+// stripControls removes C0/C1/DEL control characters (including
+// ESC, so stored reasons can never inject terminal escapes when
+// printed later) while keeping ordinary text intact.
+func stripControls(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\t' || r == '\n' || r == '\r' {
+			return ' '
+		}
+		if r < 0x20 || r >= 0x7f && r <= 0x9f {
+			return -1
+		}
+		return r
+	}, s)
 }

@@ -13,6 +13,7 @@ import os
 import sys
 import threading
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -304,6 +305,41 @@ class SidecarTest(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_forward_sets_idle_abort_options(self):
+        # C-12: a silent upstream must abort via libcurl low-speed
+        # options, not hold the per-account lock until the total
+        # timeout. Default idle window is 120s at < 1 byte/s.
+        with unittest.mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("IMPERSONATE_IDLE_TIMEOUT_SECONDS", None)
+            opts = sidecar.idle_curl_options()
+        self.assertEqual(sorted(opts.values()), [1, 120])
+        env = {"method": "GET",
+               "url": "https://claude.ai/api/organizations",
+               "headers": {}}
+        with self.post(env) as r:
+            r.read()
+        kwargs = self.session.calls[0][2]
+        self.assertIn("curl_options", kwargs)
+        self.assertEqual(sorted(kwargs["curl_options"].values()), [1, 120])
+
+    def test_forward_idle_abort_configurable_and_disableable(self):
+        with unittest.mock.patch.dict(
+                os.environ, {"IMPERSONATE_IDLE_TIMEOUT_SECONDS": "30"}):
+            self.assertEqual(
+                sorted(sidecar.idle_curl_options().values()), [1, 30])
+        with unittest.mock.patch.dict(
+                os.environ, {"IMPERSONATE_IDLE_TIMEOUT_SECONDS": "0"}):
+            self.assertEqual(sidecar.idle_curl_options(), {})
+        with unittest.mock.patch.dict(
+                os.environ, {"IMPERSONATE_IDLE_TIMEOUT_SECONDS": "junk"}):
+            self.assertEqual(
+                sorted(sidecar.idle_curl_options().values()), [1, 120])
+
+    def test_handler_socket_timeout_set(self):
+        # A client stalling mid-envelope must not pin a thread.
+        handler = sidecar.make_handler("test-token", self.session)
+        self.assertGreater(handler.timeout, 120)
 
     def test_capture_cf_cookies_parses_set_cookie(self):
         cf = sidecar.capture_cf_cookies(

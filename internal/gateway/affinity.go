@@ -225,9 +225,36 @@ func (s *Server) saveSessionsLocked() {
 // sessionMatch is a tolerant continuation match.
 type sessionMatch struct {
 	sess       *gwSession
+	key        string // stored session's key (also set for delta_empty, for locking)
 	deltaStart int    // index into req.Turns where new turns begin
 	matched    int    // stored turns matched
 	reason     string // exact|tolerant|system_changed|history_rewritten|no_stored|delta_empty
+}
+
+// cloneSession deep-copies a stored session so a completion can
+// read it outside s.mu while other requests store/forget theirs.
+// Stored sessions are never mutated in place (forgetConv replaces
+// them copy-on-write); the clone is the second half of that rule.
+func cloneSession(sess *gwSession) *gwSession {
+	if sess == nil {
+		return nil
+	}
+	cp := *sess
+	if sess.Convs != nil {
+		cp.Convs = make(map[string]string, len(sess.Convs))
+		for a, c := range sess.Convs {
+			cp.Convs[a] = c
+		}
+	}
+	if sess.Parents != nil {
+		cp.Parents = make(map[string]string, len(sess.Parents))
+		for a, p := range sess.Parents {
+			cp.Parents[a] = p
+		}
+	}
+	cp.TurnHashes = append([]string(nil), sess.TurnHashes...)
+	cp.RetrievedIDs = append([]string(nil), sess.RetrievedIDs...)
+	return &cp
 }
 
 // matchSessionLocked locates the stored session this request
@@ -256,12 +283,16 @@ func (s *Server) matchSessionLocked(req gwRequest) sessionMatch {
 		return sessionMatch{reason: "no_stored"}
 	}
 	// Canonical + legacy hashes per current turn; empty canonical
-	// turns (pure reminders) are skipped for matching.
+	// turns (pure reminders) are skipped for matching. An empty
+	// tool result is NOT skipped: it is real new content (a
+	// command with no output), and dropping it made the delta
+	// look empty and forked a fresh chat with the full history.
 	type ht struct{ canon, legacy string }
 	var cur []ht
 	var curIdx []int
 	for i, t := range req.Turns {
-		if canonicalText(t.Text) == "" && len(t.Calls) == 0 {
+		if canonicalText(t.Text) == "" && len(t.Calls) == 0 &&
+			t.Role != "tool" && t.CallID == "" {
 			continue
 		}
 		cur = append(cur, ht{turnHash(t), legacyTurnHash(t)})
@@ -301,16 +332,19 @@ func (s *Server) matchSessionLocked(req gwRequest) sessionMatch {
 		if lastPos+1 < len(curIdx) {
 			deltaStart = curIdx[lastPos+1]
 		}
-		// Delta must carry something new for the model.
+		// Delta must carry something new for the model. Any new
+		// tool turn counts, even with empty output; a user turn
+		// needs non-reminder text.
 		hasNew := false
 		for _, t := range req.Turns[deltaStart:] {
-			if (t.Role == "user" || t.Role == "tool") && canonicalText(t.Text) != "" {
+			if t.Role == "tool" || t.CallID != "" ||
+				(t.Role == "user" && canonicalText(t.Text) != "") {
 				hasNew = true
 			}
 		}
 		if !hasNew {
 			if best.sess == nil {
-				best = sessionMatch{sess: sess, deltaStart: deltaStart, matched: matched, reason: "delta_empty"}
+				best = sessionMatch{sess: sess, key: sess.Key, deltaStart: deltaStart, matched: matched, reason: "delta_empty"}
 			}
 			continue
 		}
@@ -321,22 +355,29 @@ func (s *Server) matchSessionLocked(req gwRequest) sessionMatch {
 		if sess.SystemHash != systemHash(req.System) && sess.SystemHash != hashOf(req.System) {
 			reason = "system_changed"
 		}
-		m := sessionMatch{sess: sess, deltaStart: deltaStart, matched: matched, reason: reason}
+		m := sessionMatch{sess: sess, key: sess.Key, deltaStart: deltaStart, matched: matched, reason: reason}
 		if best.sess == nil || best.reason == "delta_empty" || m.matched > best.matched {
 			best = m
 		}
 	}
 	if best.reason == "delta_empty" {
 		// Nothing new: treat as fork/new so caller does not
-		// send an empty delta, but keep the reason for logs.
-		return sessionMatch{matched: best.matched, reason: "delta_empty"}
+		// send an empty delta, but keep the reason (and the
+		// matched key, so the caller still serializes on the
+		// same session) for logs/locking.
+		return sessionMatch{key: best.key, matched: best.matched, reason: "delta_empty"}
 	}
 	return best
 }
 
 func sessionKey(header string) string { return "hdr:" + hashOf(header) }
 
-// sessionStoreKey is the map key a request's session is stored under.
+// sessionStoreKey is the map key a request's session is stored
+// under, and the per-session lock key. The system text is hashed
+// canonically (timestamps/session ids stripped, exactly like
+// matching): hashing the raw text gave every volatile system
+// prompt a new lock key, so concurrent requests of one
+// conversation ran unserialized into the same web chat.
 func sessionStoreKey(req gwRequest) string {
 	if req.SessionID != "" {
 		return sessionKey(req.SessionID)
@@ -347,23 +388,36 @@ func sessionStoreKey(req gwRequest) string {
 	if len(req.Turns) > 0 {
 		first = turnHash(req.Turns[0])
 	}
-	return "auto:" + hashOf(req.System, first)
+	return "auto:" + hashOf(canonicalText(req.System), first)
 }
 
 // storeSessionLocked records the conversation state after a successful
 // reply, including a synthetic assistant turn so the agent's next
 // history (which echoes this reply) prefix-matches. Caller holds s.mu.
-func (s *Server) storeSessionLocked(req gwRequest, account, convID string, res Result, estTokens, rotations, turnsAtRotation int, retrievedIDs []string) {
+//
+// preserveKey, when set, is the matched session's existing key:
+// the session stays under it instead of migrating to this
+// request's store key (which differs after a system-text change
+// or when only some requests carry X-Session-Id). Migrating left
+// duplicate sessions for one conversation and split the lock.
+// rotated reports a successful rotation send: every other
+// account's pre-rotation chat is dropped, so a later switch
+// opens a fresh chat instead of appending a recap into the old,
+// large one the rotation existed to shed.
+func (s *Server) storeSessionLocked(req gwRequest, account, convID string, res Result, estTokens, rotations, turnsAtRotation int, retrievedIDs []string, preserveKey string, rotated bool) {
 	s.loadSessionsLocked()
 	turns := append([]Turn{}, req.Turns...)
 	turns = append(turns, Turn{Role: "assistant", Text: res.Text, Calls: res.Calls})
 	key := sessionStoreKey(req)
+	if preserveKey != "" {
+		key = preserveKey
+	}
 	if len(retrievedIDs) > 32 {
 		retrievedIDs = retrievedIDs[len(retrievedIDs)-32:]
 	}
 	convs := map[string]string{}
 	parents := map[string]string{}
-	if prev := s.sessions[key]; prev != nil {
+	if prev := s.sessions[key]; prev != nil && !rotated {
 		for a, c := range prev.Convs {
 			convs[a] = c
 		}
@@ -449,13 +503,22 @@ func (s *Server) forgetConv(account, conv string) {
 	if s.orphanConvs[account] == conv {
 		delete(s.orphanConvs, account)
 	}
-	for _, sess := range s.sessions {
-		if sess.Convs[account] == conv {
-			delete(sess.Convs, account)
-			delete(sess.Parents, account)
-			if sess.Account == account {
-				sess.ParentUUID = ""
+	for key, sess := range s.sessions {
+		knownConv := sess.Convs[account] == conv
+		currentConv := sess.Account == account && sess.ConvID == conv
+		if knownConv || currentConv {
+			// Copy-on-write: a completion may hold a snapshot
+			// of this session and read it outside s.mu, so the
+			// stored object is replaced, never mutated.
+			cp := cloneSession(sess)
+			if knownConv {
+				delete(cp.Convs, account)
+				delete(cp.Parents, account)
 			}
+			if currentConv {
+				cp.ParentUUID = ""
+			}
+			s.sessions[key] = cp
 		}
 	}
 	s.saveSessionsLocked()

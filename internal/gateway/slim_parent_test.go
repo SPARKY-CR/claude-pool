@@ -79,6 +79,8 @@ func TestRecapHeadlessInProjectMode(t *testing.T) {
 	setupHome(t, "a1", "a2")
 	fr := &fakeProjectRunner{fakeRunner: fakeRunner{reply: "hi"}}
 	srv := testServer(fr)
+	on := true
+	srv.ProjectMode = &on
 	post(t, srv, "/v1/chat/completions", projectBody, "test-key")
 	// Force failover to a2 on the continuation: recap must not
 	// resend the seeded header.

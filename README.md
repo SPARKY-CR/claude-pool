@@ -34,7 +34,7 @@ blocks direct requests) needs Python + `curl_cffi`; enable it in
 one command, or let the installer do it:
 
 ```sh
-pkg install python && pip install --pre curl_cffi
+pkg install python && pip install 'curl_cffi==0.13.0'
 # or: curl -fsSL https://raw.githubusercontent.com/SPARKY-CR/claude-pool/main/install.sh | INSTALL_SIDECAR=1 bash
 ```
 
@@ -515,7 +515,7 @@ the same server. It is the only Python piece and it is off by
 default; direct behavior is unchanged without it.
 
 ```sh
-pip install curl_cffi
+pip install 'curl_cffi==0.13.0'
 python3 lib/impersonate_proxy.py        # 127.0.0.1:8790, keep running
 ./claude setup --impersonate http://127.0.0.1:8790
 ./claude serve --impersonate http://127.0.0.1:8790

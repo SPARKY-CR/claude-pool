@@ -151,7 +151,7 @@ func (s *Server) projectMode() bool {
 			return true
 		}
 	}
-	return true
+	return false // opt-in only (audit L6)
 }
 
 // slimTools shortens tool definitions for seeding and for every

@@ -27,6 +27,15 @@ import (
 // already complete (one-line base64 backup) proceeds on Enter alone;
 // EOF is only a fallback for multi-line input.
 func Backup(args []string) error {
+	return backupWithIO(args, os.Stdout, os.Stderr, nil)
+}
+
+// backupWithIO is Backup with injectable streams/passphrase reader
+// for tests. In --stdout mode stdout carries ONLY the base64 line
+// (so `claude backup --stdout > file` stays restorable): the
+// banner, step lines, passphrase prompts and summary all go to
+// stderr / the terminal.
+func backupWithIO(args []string, stdoutW, stderrW io.Writer, readPass func(prompt string) string) error {
 	stdout := false
 	file := ""
 	for _, a := range args {
@@ -43,22 +52,29 @@ func Backup(args []string) error {
 	if err != nil {
 		return err
 	}
-	printBanner("Claude backup", "Encrypted account backup.")
-	fmt.Printf("[1/2] Accounts: %s\n", strings.Join(accountNames(p), ", "))
-	fmt.Println("      Choose a passphrase (at least 8 characters). It is hidden while you type.")
-	pass := term.ReadHidden("      Passphrase: ")
-	again := term.ReadHidden("      Repeat passphrase: ")
+	human := stdoutW
+	if stdout {
+		human = stderrW
+	}
+	if readPass == nil {
+		readPass = func(prompt string) string { return backupPassphrase(stdout, prompt) }
+	}
+	printBannerTo(human, "Claude backup", "Encrypted account backup.")
+	fmt.Fprintf(human, "[1/2] Accounts: %s\n", disp(strings.Join(accountNames(p), ", ")))
+	fmt.Fprintln(human, "      Choose a passphrase (at least 8 characters). It is hidden while you type.")
+	pass := readPass("      Passphrase: ")
+	again := readPass("      Repeat passphrase: ")
 	if pass != again {
 		return fmt.Errorf("passphrases do not match; nothing written")
 	}
-	fmt.Println("[2/2] Encrypting backup...")
+	fmt.Fprintln(human, "[2/2] Encrypting backup...")
 	data, err := backup.Encrypt(p, pass)
 	if err != nil {
 		return err
 	}
 	if stdout {
-		fmt.Println(base64.StdEncoding.EncodeToString(data))
-		fmt.Fprint(os.Stderr, backupSummary("", p, len(data), true))
+		fmt.Fprintln(stdoutW, base64.StdEncoding.EncodeToString(data))
+		fmt.Fprint(stderrW, backupSummary("", p, len(data), true))
 		return nil
 	}
 	if file == "" {
@@ -71,8 +87,25 @@ func Backup(args []string) error {
 	if err != nil {
 		abs = file
 	}
-	fmt.Print(backupSummary(abs, p, len(data), false))
+	fmt.Fprint(stdoutW, backupSummary(abs, p, len(data), false))
 	return nil
+}
+
+// backupPassphrase reads a hidden passphrase. In --stdout mode the
+// prompt must not land in the redirected stdout, so it goes to
+// /dev/tty when available, else stderr with input from stdin.
+func backupPassphrase(stdoutMode bool, prompt string) string {
+	if !stdoutMode {
+		return term.ReadHidden(prompt)
+	}
+	if tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0); err == nil {
+		defer tty.Close()
+		return term.ReadHiddenFrom(tty, prompt)
+	}
+	fmt.Fprint(os.Stderr, prompt)
+	line, _ := term.SharedReader().ReadString('\n')
+	fmt.Fprintln(os.Stderr)
+	return strings.TrimRight(line, "\r\n")
 }
 
 // restoreIntro is shown before any reading so the user is never
@@ -178,7 +211,7 @@ func Restore(args []string, proxy string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "Backup opened: %d account(s) (%s).\n", len(p.Accounts), strings.Join(accountNames(p), ", "))
+	fmt.Fprintf(os.Stderr, "Backup opened: %d account(s) (%s).\n", len(p.Accounts), disp(strings.Join(accountNames(p), ", ")))
 	existing := transport.ListAccounts()
 	if mode == "" {
 		if len(existing) == 0 {
@@ -372,17 +405,17 @@ func backupSummary(file string, p backup.Payload, size int, stdout bool) string 
 	if stdout {
 		b.WriteString("Output    : printed above (copy the whole line)\n")
 	} else {
-		fmt.Fprintf(&b, "File      : %s\n", file)
+		fmt.Fprintf(&b, "File      : %s\n", disp(file))
 	}
-	fmt.Fprintf(&b, "Accounts  : %d (%s)\n", len(names), strings.Join(names, ", "))
+	fmt.Fprintf(&b, "Accounts  : %d (%s)\n", len(names), disp(strings.Join(names, ", ")))
 	fmt.Fprintf(&b, "Size      : %d bytes\n", size)
 	b.WriteString("Encrypted : yes - passphrase required to restore\n")
 	if stdout {
 		fmt.Fprintf(&b, "Restore   : %s restore --stdin\n", SelfCmd())
 		b.WriteString("Note      : paste the printed line, then enter the passphrase. Keep both private.\n")
 	} else {
-		fmt.Fprintf(&b, "Copy      : cat %s\n", file)
-		fmt.Fprintf(&b, "Restore   : %s restore %s\n", SelfCmd(), file)
+		fmt.Fprintf(&b, "Copy      : cat %s\n", disp(file))
+		fmt.Fprintf(&b, "Restore   : %s restore %s\n", SelfCmd(), disp(file))
 		b.WriteString("Note      : keep the file and passphrase private; without the passphrase it cannot be restored.\n")
 	}
 	return b.String()
@@ -392,15 +425,18 @@ func restoreSummary(saved, skipped []string, mode string) string {
 	var b strings.Builder
 	b.WriteString("\nRestore done\n")
 	b.WriteString("------------\n")
-	fmt.Fprintf(&b, "Mode      : %s\n", mode)
+	fmt.Fprintf(&b, "Mode      : %s\n", disp(mode))
 	fmt.Fprintf(&b, "Restored  : %d", len(saved))
 	if len(saved) > 0 {
-		fmt.Fprintf(&b, " (%s)", strings.Join(saved, ", "))
+		fmt.Fprintf(&b, " (%s)", disp(strings.Join(saved, ", ")))
 	}
 	b.WriteString("\n")
 	if len(skipped) > 0 {
-		fmt.Fprintf(&b, "Skipped   : %d (%s) - not saved\n", len(skipped), strings.Join(skipped, ", "))
+		fmt.Fprintf(&b, "Skipped   : %d (%s) - not saved\n", len(skipped), disp(strings.Join(skipped, ", ")))
 	}
+	b.WriteString("Note      : cookies are stored plaintext in private (0600) files on this device;\n")
+	b.WriteString("            anyone with access to this user account can use them. Keep the\n")
+	b.WriteString("            device encrypted and the backup passphrase private.\n")
 	fmt.Fprintf(&b, "Check     : %s accounts\n", SelfCmd())
 	fmt.Fprintf(&b, "Chat      : %s\n", SelfCmd())
 	return b.String()

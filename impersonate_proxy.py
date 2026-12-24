@@ -30,6 +30,9 @@ Then run the gateway with the sidecar enabled:
 
 Optional upstream proxy: IMPERSONATE_PROXY=socks5h://host:port
 Optional upstream timeout: IMPERSONATE_TIMEOUT_SECONDS (default 600).
+Optional upstream idle timeout: IMPERSONATE_IDLE_TIMEOUT_SECONDS
+(default 120; 0 disables). A stream that sends nothing for that
+long is aborted instead of holding its per-account lock forever.
 Optional private log file: --log-file PATH (created chmod 600).
 """
 
@@ -261,6 +264,36 @@ def capture_cf_cookies(resp_headers, cf):
     return cf
 
 
+def _env_seconds(name, default):
+    try:
+        return int(os.environ.get(name, str(default)))
+    except ValueError:
+        return default
+
+
+def idle_curl_options():
+    """libcurl low-speed abort: < 1 byte/s for the idle window.
+
+    The total timeout alone lets a stalled stream hold its
+    per-account session lock until it fires (600s by default);
+    the Go side aborts its read sooner, but this thread stays
+    blocked in iter_content. LOW_SPEED_LIMIT/TIME make curl
+    itself give up on silence while a flowing stream of any
+    length is untouched. Returns {} when disabled.
+    """
+    idle = _env_seconds("IMPERSONATE_IDLE_TIMEOUT_SECONDS", 120)
+    if idle <= 0:
+        return {}
+    try:
+        from curl_cffi.const import CurlOpt
+        limit_opt, time_opt = CurlOpt.LOW_SPEED_LIMIT, CurlOpt.LOW_SPEED_TIME
+    except Exception:
+        # libcurl option numbers (stable C API): the same values
+        # CurlOpt carries, for environments without curl_cffi.
+        limit_opt, time_opt = 19, 20
+    return {limit_opt: 1, time_opt: idle}
+
+
 def forward(session, method, url, headers, body):
     """Run one upstream request; returns the streaming response."""
     clean = {k: v for k, v in headers.items() if k.lower() not in DROP_HEADERS}
@@ -268,12 +301,12 @@ def forward(session, method, url, headers, body):
     for name in NAV_ONLY_HEADERS:
         if name.lower() not in present:
             clean[name] = None  # drop curl_cffi navigation default
-    try:
-        timeout = int(os.environ.get("IMPERSONATE_TIMEOUT_SECONDS", "600"))
-    except ValueError:
-        timeout = 600
+    timeout = _env_seconds("IMPERSONATE_TIMEOUT_SECONDS", 600)
     kwargs = {"headers": clean, "stream": True, "timeout": max(1, timeout),
               "allow_redirects": False}
+    idle_options = idle_curl_options()
+    if idle_options:
+        kwargs["curl_options"] = idle_options
     proxy = os.environ.get("IMPERSONATE_PROXY", "")
     if proxy:
         kwargs["proxies"] = {"http": proxy, "https": proxy}
@@ -287,6 +320,7 @@ def make_handler(token, session_factory):
     # (no shared cookie jar across accounts), or a session for tests.
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 180
 
         def log_message(self, fmt, *args):  # keep logs free of details
             pass

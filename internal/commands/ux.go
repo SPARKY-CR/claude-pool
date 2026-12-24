@@ -2,10 +2,12 @@ package commands
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"claude/internal/agent"
 	"claude/internal/config"
 	"claude/internal/render"
 	"claude/internal/sidecar"
@@ -23,8 +25,14 @@ func SelfCmd() string {
 	if strings.HasSuffix(os.Args[0], ".test") {
 		return "claude"
 	}
-	return os.Args[0]
+	return disp(os.Args[0])
 }
+
+// disp sanitizes untrusted text for terminal display (ANSI/OSC,
+// CR overwrites, bidi overrides become visible escapes). Use it
+// for anything from the model, the server, files or argv before
+// printing; keep the raw value for execution/storage.
+func disp(s string) string { return agent.SanitizeDisplay(s) }
 
 // InstallDir is the folder holding this binary (update target).
 func InstallDir() string {
@@ -44,7 +52,7 @@ func PlainError(err error) string {
 	if err == nil {
 		return ""
 	}
-	msg := err.Error()
+	msg := disp(err.Error())
 	lower := strings.ToLower(msg)
 	next := ""
 	switch {
@@ -85,8 +93,12 @@ func uiPalette() render.Palette { return render.PaletteFor(config.Get("style"), 
 
 // printBanner is the shared title block (same as chat/serve/setup).
 func printBanner(title, subtitle string) {
-	for _, l := range render.Banner(title, subtitle, uiPalette(), uiColor(), render.Width()) {
-		fmt.Println(l)
+	printBannerTo(os.Stdout, title, subtitle)
+}
+
+func printBannerTo(w io.Writer, title, subtitle string) {
+	for _, l := range render.Banner(disp(title), disp(subtitle), uiPalette(), uiColor(), render.Width()) {
+		fmt.Fprintln(w, l)
 	}
 }
 
@@ -94,11 +106,11 @@ func printBanner(title, subtitle string) {
 // else the account's cached default, else "default (auto)".
 func ModelLabel(chosen, account string) string {
 	if chosen != "" {
-		return chosen
+		return disp(chosen)
 	}
 	if account != "" {
 		if m := config.Get("health_default_model_" + account); m != "" {
-			return m + " (default)"
+			return disp(m) + " (default)"
 		}
 	}
 	return "default (auto)"

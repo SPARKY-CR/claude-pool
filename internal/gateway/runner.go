@@ -120,6 +120,45 @@ func (rr *realRunner) Models(ctx context.Context, account string) ([]transport.M
 	return client.Models(ctx, org)
 }
 
+// errProjectCap is returned at the gateway-project cap; the
+// caller falls back to the full-header prompt.
+var errProjectCap = fmt.Errorf("gateway project cap reached")
+
+// decideGatewayProject picks the project for one header version:
+// the header's own project when it exists, else the legacy
+// project when it already holds this exact header, else a new
+// project -- but only below the cap. At the cap it returns
+// errProjectCap instead of taking over another header's project
+// and replacing its header doc (which silently changed the
+// system prompt of that agent's ongoing chats, and made two
+// alternating headers re-seed the shared project back and forth).
+func decideGatewayProject(projects []transport.Project, wantName string, legacyMatches bool, max int) (proj transport.Project, create bool, err error) {
+	gatewayProjects := 0
+	var legacy transport.Project
+	for _, p := range projects {
+		if isGatewayProject(p.Name) {
+			gatewayProjects++
+		}
+		if p.Name == wantName {
+			proj = p
+		}
+		if p.Name == projectName {
+			legacy = p
+		}
+	}
+	if proj.UUID != "" {
+		return proj, false, nil
+	}
+	if legacyMatches && legacy.UUID != "" {
+		return legacy, false, nil
+	}
+	if gatewayProjects >= max {
+		return transport.Project{}, false,
+			fmt.Errorf("%w: %d gateway projects (cap %d)", errProjectCap, gatewayProjects, max)
+	}
+	return transport.Project{}, true, nil
+}
+
 // EnsureProject finds or creates this account's gateway project
 // for this header version and seeds the header doc when its hash
 // changed. Different headers get different projects
@@ -145,56 +184,39 @@ func (rr *realRunner) EnsureProject(ctx context.Context, account, header, hash s
 		return "", false, err
 	}
 	wantName := projectNameForHash(hash)
-	var proj, legacy transport.Project
-	gatewayProjects := 0
+	var legacy transport.Project
+	wantExists := false
 	for _, p := range projects {
-		if isGatewayProject(p.Name) {
-			gatewayProjects++
-		}
-		if p.Name == wantName {
-			proj = p
-		}
 		if p.Name == projectName {
 			legacy = p
+		}
+		if p.Name == wantName {
+			wantExists = true
 		}
 	}
 	// Reuse the legacy unsuffixed project only while it already
 	// holds this exact header version; otherwise it belongs to
 	// another header and must not be overwritten.
-	if proj.UUID == "" && legacy.UUID != "" {
+	legacyMatches := false
+	if !wantExists && legacy.UUID != "" {
 		if docs, derr := client.ListProjectDocs(ctx, org, legacy.UUID); derr == nil {
 			mark := projectHeaderMark + hash + " -->"
 			for _, d := range docs {
 				if d.FileName == projectHeaderDoc && strings.Contains(d.Content, mark) {
-					proj = legacy
+					legacyMatches = true
 					break
 				}
 			}
 		}
 	}
-	if proj.UUID == "" {
-		if gatewayProjects >= maxGatewayProjects() {
-			// At the cap (frequent header changes or many
-			// agents): evict the legacy/oldest gateway project
-			// by replacing its header doc instead of failing
-			// forever. The gateway invalidates other cached
-			// headers pointing at this project when seeded, so
-			// a returning header re-seeds rather than silently
-			// inheriting the wrong one.
-			for _, p := range projects {
-				if isGatewayProject(p.Name) {
-					proj = p
-					break
-				}
-			}
-			if legacy.UUID != "" {
-				proj = legacy
-			}
-		} else {
-			proj, err = client.CreateProject(ctx, org, wantName)
-			if err != nil {
-				return "", false, err
-			}
+	proj, create, err := decideGatewayProject(projects, wantName, legacyMatches, maxGatewayProjects())
+	if err != nil {
+		return "", false, err
+	}
+	if create {
+		proj, err = client.CreateProject(ctx, org, wantName)
+		if err != nil {
+			return "", false, err
 		}
 	}
 	docs, err := client.ListProjectDocs(ctx, org, proj.UUID)

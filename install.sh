@@ -130,15 +130,15 @@ main() {
   elif [ "${INSTALL_SIDECAR:-}" = "1" ] && { [ -n "${TERMUX_VERSION:-}" ] || [ -d /data/data/com.termux ]; }; then
     # Opt-in only: never install packages without being asked.
     echo "Sidecar: installing Python + curl_cffi (INSTALL_SIDECAR=1)..."
-    pkg install -y python && pip install --pre curl_cffi \
+    pkg install -y python && pip install 'curl_cffi==0.13.0' \
       && echo "Sidecar: ready (auto-starts with chat/accounts/serve)" \
-      || echo "Sidecar: install failed; chat still works direct. Retry: pkg install python && pip install --pre curl_cffi"
+      || echo "Sidecar: install failed; chat still works direct. Retry: pkg install python && pip install 'curl_cffi==0.13.0'"
   elif [ -n "${TERMUX_VERSION:-}" ] || [ -d /data/data/com.termux ]; then
     echo "Sidecar: off (optional, helps when Cloudflare blocks direct requests)."
-    echo "  Enable in one command: pkg install python && pip install --pre curl_cffi"
+    echo "  Enable in one command: pkg install python && pip install 'curl_cffi==0.13.0'"
     echo "  Or reinstall with:     curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | INSTALL_SIDECAR=1 bash"
   else
-    echo "Sidecar: off (optional). Enable: pip install curl_cffi"
+    echo "Sidecar: off (optional). Enable: pip install 'curl_cffi==0.13.0'"
   fi
   echo
   echo "Next steps:"

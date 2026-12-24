@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"claude/internal/config"
 )
@@ -79,7 +80,13 @@ func (t *Transcript) Recap() string {
 	text := sb.String()
 	const cap = 6000
 	if len(text) > cap {
-		text = "[... earlier messages truncated ...]\n" + text[len(text)-cap:]
+		// Cut on a rune boundary: a byte cut mid-rune sent
+		// invalid UTF-8 for non-ASCII (e.g. Persian) chats.
+		start := len(text) - cap
+		for start < len(text) && !utf8.RuneStart(text[start]) {
+			start++
+		}
+		text = "[... earlier messages truncated ...]\n" + text[start:]
 	}
 	return "Context from our previous conversation (the account changed, " +
 		"so this is a recap, not the original chat):\n" + text +

@@ -9,7 +9,7 @@ import (
 
 func TestInstallHintTermux(t *testing.T) {
 	t.Setenv("PREFIX", "/data/data/com.termux/files/usr")
-	if h := InstallHint(); !strings.Contains(h, "pkg install python") || !strings.Contains(h, "--pre curl_cffi") {
+	if h := InstallHint(); !strings.Contains(h, "pkg install python") || !strings.Contains(h, "curl_cffi==") {
 		t.Fatalf("termux hint = %q", h)
 	}
 }

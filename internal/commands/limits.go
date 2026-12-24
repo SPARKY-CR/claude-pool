@@ -35,10 +35,10 @@ func printProjectHealth() {
 	for _, h := range list {
 		state := "ok"
 		if h.LastError != "" {
-			state = "fallback: " + h.LastError
+			state = "fallback: " + disp(h.LastError)
 		}
 		fmt.Printf("  %-12s header %s %d chars, seeded %v, fallbacks %d, %s\n",
-			h.Account, h.HeaderHash, h.HeaderChars, h.Seeded, h.Fallbacks, state)
+			disp(h.Account), disp(h.HeaderHash), h.HeaderChars, h.Seeded, h.Fallbacks, state)
 	}
 }
 
@@ -67,10 +67,10 @@ func Limits() error {
 	sort.Strings(names)
 	for _, name := range names {
 		st := report.Accounts[name]
-		fmt.Printf("\nAccount %s\n", name)
+		fmt.Printf("\nAccount %s\n", disp(name))
 		fmt.Printf("  Samples        %d (success %d, rate limited %d, errors %d)\n",
 			st.Samples, st.Successes, st.RateLimited, st.Errors)
-		fmt.Printf("  Confidence     %s\n", st.Confidence)
+		fmt.Printf("  Confidence     %s\n", disp(st.Confidence))
 		if st.MinSuccessInterval >= 0 {
 			fmt.Printf("  Fastest ok gap %.0fs between sends\n", st.MinSuccessInterval)
 		}
@@ -91,7 +91,7 @@ func Limits() error {
 				if w.ResetsAt > 0 {
 					reset = time.Unix(w.ResetsAt, 0).In(loc).Format("2006-01-02 15:04:05 MST")
 				}
-				fmt.Printf("    %-8s used %.1f%%  resets %s\n", w.Name, w.Utilization*100, reset)
+				fmt.Printf("    %-8s used %.1f%%  resets %s\n", disp(w.Name), w.Utilization*100, reset)
 			}
 		}
 		fmt.Println("  By gap between sends:")

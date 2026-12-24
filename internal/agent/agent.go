@@ -3,43 +3,132 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 var sensitiveNames = map[string]bool{
 	".env": true, "credentials": true, "id_rsa": true, "id_ed25519": true,
-	".netrc": true, ".npmrc": true,
+	".netrc": true, ".npmrc": true, ".envrc": true, ".git-credentials": true,
+	".pypirc": true, ".dockercfg": true, ".pgpass": true, ".my.cnf": true,
+	".boto": true, ".s3cfg": true, ".vault-token": true, ".terraformrc": true,
+	"kubeconfig": true, ".kubeconfig": true, "auth.json": true,
+	"cookies.sqlite": true, "key4.db": true, "logins.json": true,
+	"login data": true, "cookies": true, "web data": true,
+	".yarnrc": true, ".yarnrc.yml": true,
+	"terraform.tfstate": true, ".htpasswd": true, "shadow": true,
 }
 
-func Sensitive(path string) bool {
-	base := strings.ToLower(filepath.Base(path))
-	if sensitiveNames[base] || strings.HasPrefix(base, ".env.") || strings.HasPrefix(base, ".claude_") || base == ".envrc" || base == ".git-credentials" || strings.Contains(base, "claude-backup") {
-		return true
+// sensitiveDirs are never listed, read or written, at any depth.
+// Comparison is case-insensitive and separator-normalised, so
+// ".SSH\\id_rsa" and ".Aws/credentials" are caught too.
+var sensitiveDirs = map[string]bool{
+	".git": true, ".ssh": true, ".aws": true, ".gnupg": true,
+	".kube": true, ".docker": true, ".azure": true, ".password-store": true,
+	"keyrings": true, "gcloud": true,
+}
+
+// isPrivateKeyName matches SSH private key file names (not .pub).
+func isPrivateKeyName(base string) bool {
+	if strings.HasSuffix(base, ".pub") {
+		return false
 	}
-	for _, suf := range []string{".pem", ".key", ".p12", ".pfx", ".keystore"} {
-		if strings.HasSuffix(base, suf) {
-			return true
-		}
-	}
-	if strings.Contains(base, "secret") || strings.Contains(base, "credential") {
-		return true
-	}
-	parts := strings.Split(filepath.ToSlash(path), "/")
-	for _, p := range parts {
-		if p == ".git" || p == ".ssh" || p == ".aws" || p == ".gnupg" {
+	for _, pre := range []string{"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "id_xmss"} {
+		if base == pre || strings.HasPrefix(base, pre+"_") || strings.HasPrefix(base, pre+"-") || strings.HasPrefix(base, pre+".") {
 			return true
 		}
 	}
 	return false
+}
+
+func Sensitive(path string) bool {
+	norm := strings.ReplaceAll(path, "\\", "/")
+	parts := strings.Split(norm, "/")
+	for i, part := range parts {
+		lp := strings.ToLower(part)
+		if sensitiveDirs[lp] {
+			return true
+		}
+		// Credential stores nested under a config dir.
+		if lp == "gh" && i > 0 && strings.ToLower(parts[i-1]) == ".config" {
+			return true
+		}
+		if lp == "gcloud" || lp == "google-cloud-sdk" {
+			return true
+		}
+	}
+	base := strings.ToLower(filepath.Base(norm))
+	if sensitiveNames[base] || strings.HasPrefix(base, ".env") ||
+		strings.HasSuffix(base, ".env") || strings.HasPrefix(base, ".claude_") ||
+		strings.HasPrefix(base, ".claude-") || strings.Contains(base, "claude-backup") ||
+		isPrivateKeyName(base) || strings.HasSuffix(base, ".envrc") ||
+		strings.HasPrefix(base, "service-account") ||
+		strings.HasPrefix(base, "service_account") ||
+		strings.Contains(base, "firebase-adminsdk") ||
+		strings.HasSuffix(base, ".tfstate") || strings.Contains(base, ".tfstate.") ||
+		strings.HasSuffix(base, ".tfvars") {
+		return true
+	}
+	for _, suf := range []string{".pem", ".key", ".p12", ".pfx", ".keystore",
+		".jks", ".ppk", ".kdbx", ".ovpn", ".keytab", ".p8", ".der"} {
+		if strings.HasSuffix(base, suf) {
+			return true
+		}
+	}
+	for _, sub := range []string{"secret", "credential", "sessionkey",
+		"session_key", "access_token", "refresh_token", "api_key",
+		"apikey", "private_key", "privatekey", "_token.", "-token.",
+		"passwords.", "passwd."} {
+		if strings.Contains(base, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+// SanitizeDisplay makes untrusted text (model output, tool
+// commands/paths/diffs, command output, server-provided titles)
+// safe to print: ANSI/OSC escape sequences, CR overwrites, other
+// C0/C1 controls and bidi overrides are shown as visible escapes
+// instead of being executed by the terminal. Newlines and tabs
+// pass through; ordinary text (including Persian and ZWNJ) is
+// unchanged. This is display-only: callers keep the raw value for
+// execution/storage and print the sanitized form for approval, so
+// what the user approves is what they actually see.
+func SanitizeDisplay(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\n' || r == '\t':
+			b.WriteRune(r)
+		case r == '\r':
+			b.WriteString(`\r`)
+		case r == 0x1b:
+			b.WriteString(`\x1b`)
+		case r < 0x20 || r == 0x7f:
+			fmt.Fprintf(&b, `\x%02x`, r)
+		case r >= 0x80 && r <= 0x9f:
+			fmt.Fprintf(&b, `\u%04x`, r)
+		case r >= 0x202a && r <= 0x202e || r >= 0x2066 && r <= 0x2069 ||
+			r == 0x200e || r == 0x200f || r == 0xfeff:
+			fmt.Fprintf(&b, `\u%04x`, r)
+		case r == utf8.RuneError:
+			b.WriteString(`\ufffd`)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 func Tree(root string, maxEntries int) string {
@@ -58,6 +147,9 @@ func Tree(root string, maxEntries int) string {
 		if d.IsDir() {
 			switch d.Name() {
 			case ".git", "node_modules", "vendor", "__pycache__", ".idea":
+				return filepath.SkipDir
+			}
+			if Sensitive(rel) {
 				return filepath.SkipDir
 			}
 			lines = append(lines, rel+"/")
@@ -121,7 +213,7 @@ func Diff(path, oldText, newText string) string {
 	b := strings.Split(newText, "\n")
 	// LCS table (capped)
 	if len(a) > 2000 || len(b) > 2000 {
-		return fmt.Sprintf("--- a/%s\n+++ b/%s\n(file too large for inline diff)\n", path, path)
+		return fmt.Sprintf("--- a/%s\n+++ b/%s\n(file too large for inline diff)\n", SanitizeDisplay(path), SanitizeDisplay(path))
 	}
 	dp := make([][]int, len(a)+1)
 	for i := range dp {
@@ -139,27 +231,27 @@ func Diff(path, oldText, newText string) string {
 		}
 	}
 	var sb strings.Builder
-	sb.WriteString("--- a/" + path + "\n+++ b/" + path + "\n")
+	sb.WriteString("--- a/" + SanitizeDisplay(path) + "\n+++ b/" + SanitizeDisplay(path) + "\n")
 	i, j := 0, 0
 	for i < len(a) && j < len(b) {
 		switch {
 		case a[i] == b[j]:
-			sb.WriteString(" " + a[i] + "\n")
+			sb.WriteString(" " + SanitizeDisplay(a[i]) + "\n")
 			i++
 			j++
 		case dp[i+1][j] >= dp[i][j+1]:
-			sb.WriteString("-" + a[i] + "\n")
+			sb.WriteString("-" + SanitizeDisplay(a[i]) + "\n")
 			i++
 		default:
-			sb.WriteString("+" + b[j] + "\n")
+			sb.WriteString("+" + SanitizeDisplay(b[j]) + "\n")
 			j++
 		}
 	}
 	for ; i < len(a); i++ {
-		sb.WriteString("-" + a[i] + "\n")
+		sb.WriteString("-" + SanitizeDisplay(a[i]) + "\n")
 	}
 	for ; j < len(b); j++ {
-		sb.WriteString("+" + b[j] + "\n")
+		sb.WriteString("+" + SanitizeDisplay(b[j]) + "\n")
 	}
 	return sb.String()
 }
@@ -173,17 +265,42 @@ type Action struct {
 	Command string `json:"command"`
 }
 
-var toolBlockRe = regexp.MustCompile("(?s)```tool\\s*\n(.*?)```")
-
+// ParseActions extracts ```tool blocks. The JSON object is decoded
+// with json.Decoder rather than a fence regex, so a write whose
+// content itself contains ``` (any Markdown file) still parses:
+// the decoder stops at the end of the JSON value, and scanning
+// resumes after it. Malformed blocks are skipped, not fatal.
 func ParseActions(reply string) []Action {
 	var out []Action
-	for _, m := range toolBlockRe.FindAllStringSubmatch(reply, -1) {
+	rest := reply
+	for {
+		i := strings.Index(rest, "```tool")
+		if i < 0 {
+			return out
+		}
+		rest = rest[i+len("```tool"):]
+		// Skip to the end of the opening fence line, unless the
+		// JSON starts on the same line as the fence.
+		trimmed := strings.TrimLeft(rest, " \t")
+		if !strings.HasPrefix(trimmed, "{") {
+			if j := strings.IndexByte(rest, '\n'); j >= 0 {
+				rest = rest[j+1:]
+			} else {
+				return out
+			}
+		} else {
+			rest = trimmed
+		}
+		dec := json.NewDecoder(bytes.NewReader([]byte(rest)))
 		var a Action
-		if err := json.Unmarshal([]byte(strings.TrimSpace(m[1])), &a); err == nil && a.Action != "" {
+		if err := dec.Decode(&a); err != nil {
+			continue
+		}
+		rest = rest[dec.InputOffset():]
+		if a.Action != "" {
 			out = append(out, a)
 		}
 	}
-	return out
 }
 
 const Protocol = `You are working inside a project folder through a terminal tool.
@@ -196,25 +313,44 @@ Rules: one action per block; edits and commands need user approval and may be re
 never ask for .env, keys or credentials; keep edits small; after acting you will
 receive the result and may continue. When finished, output {"action":"done"} and a summary.`
 
+// editResult computes the post-edit text. An edit with empty Old
+// is rejected: strings.Contains(x, "") is always true and Replace
+// would silently prepend New. A file that exists but cannot be
+// read is an error, never treated as empty (a following write
+// would clobber it).
+func editResult(root string, a Action) (full, oldText, newText string, err error) {
+	if Sensitive(a.Path) {
+		return "", "", "", fmt.Errorf("refused: sensitive file %s", a.Path)
+	}
+	full, err = contained(root, a.Path)
+	if err != nil {
+		return "", "", "", err
+	}
+	oldBytes, rerr := os.ReadFile(full)
+	if rerr != nil && !os.IsNotExist(rerr) {
+		return "", "", "", rerr
+	}
+	oldText = string(oldBytes)
+	if a.Action == "write" {
+		return full, oldText, a.Content, nil
+	}
+	if a.Old == "" {
+		return "", "", "", fmt.Errorf("edit with empty old refused for %s; use write to create or replace a file", a.Path)
+	}
+	if rerr != nil {
+		return "", "", "", fmt.Errorf("edit target not found in %s", a.Path)
+	}
+	if !strings.Contains(oldText, a.Old) {
+		return "", "", "", fmt.Errorf("edit target not found in %s", a.Path)
+	}
+	return full, oldText, strings.Replace(oldText, a.Old, a.New, 1), nil
+}
+
 // ApplyEdit writes after caller approval. Returns diff shown.
 func ApplyEdit(root string, a Action) (string, error) {
-	if Sensitive(a.Path) {
-		return "", fmt.Errorf("refused: sensitive file %s", a.Path)
-	}
-	cleanFull, err := contained(root, a.Path)
+	cleanFull, oldText, newText, err := editResult(root, a)
 	if err != nil {
 		return "", err
-	}
-	oldBytes, _ := os.ReadFile(cleanFull)
-	oldText := string(oldBytes)
-	var newText string
-	if a.Action == "write" {
-		newText = a.Content
-	} else {
-		if !strings.Contains(oldText, a.Old) {
-			return "", fmt.Errorf("edit target not found in %s", a.Path)
-		}
-		newText = strings.Replace(oldText, a.Old, a.New, 1)
 	}
 	diff := Diff(a.Path, oldText, newText)
 	if err := os.MkdirAll(filepath.Dir(cleanFull), 0o755); err != nil {
@@ -224,21 +360,9 @@ func ApplyEdit(root string, a Action) (string, error) {
 }
 
 func PreviewEdit(root string, a Action) (string, error) {
-	if Sensitive(a.Path) {
-		return "", fmt.Errorf("refused: sensitive file %s", a.Path)
-	}
-	cleanFull, err := contained(root, a.Path)
+	_, oldText, newText, err := editResult(root, a)
 	if err != nil {
 		return "", err
-	}
-	oldBytes, _ := os.ReadFile(cleanFull)
-	oldText := string(oldBytes)
-	newText := a.Content
-	if a.Action == "edit" {
-		if !strings.Contains(oldText, a.Old) {
-			return "", fmt.Errorf("edit target not found in %s", a.Path)
-		}
-		newText = strings.Replace(oldText, a.Old, a.New, 1)
 	}
 	return Diff(a.Path, oldText, newText), nil
 }
@@ -248,6 +372,11 @@ func RunCommand(root, command string, timeout time.Duration) string {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sh", "-c", command)
 	cmd.Dir = root
+	// Kill the whole process group on timeout, not just sh:
+	// grandchildren (npm run dev, tail -f, ...) otherwise keep
+	// the output pipe open and CombinedOutput hangs forever.
+	prepareCommand(cmd)
+	cmd.WaitDelay = 2 * time.Second
 	out, err := cmd.CombinedOutput()
 	s := string(out)
 	const cap = 8192

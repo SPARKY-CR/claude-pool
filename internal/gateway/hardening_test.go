@@ -260,6 +260,7 @@ func (b *syncBuffer) String() string {
 func getHealth(t *testing.T, srv *Server) (int, map[string]any) {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	req.Header.Set("Authorization", "Bearer test-key")
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
 	var body map[string]any

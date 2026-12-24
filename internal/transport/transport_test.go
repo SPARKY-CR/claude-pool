@@ -57,12 +57,22 @@ func TestCookieParse(t *testing.T) {
 }
 
 func TestUsageParseScales(t *testing.T) {
+	// Fraction scale: every window <= 1.
 	w := ParseUsage(map[string]any{
 		"five_hour": map[string]any{"utilization": 0.42, "resets_at": "2026-12-21T19:40:00Z"},
-		"seven_day": map[string]any{"utilization": 31.0},
+		"seven_day": map[string]any{"utilization": 0.31},
 		"junk":      "x",
 	})
-	if len(w) != 2 || w[0].Name != "five_hour" || w[0].Percent != 42 {
+	if len(w) != 2 || w[0].Name != "five_hour" || w[0].Percent != 42 || w[1].Percent != 31 {
 		t.Fatalf("usage: %+v", w)
+	}
+	// Percent scale: any window > 1 puts the whole response on
+	// the 0..100 scale (C-07; per-value scaling was non-monotonic).
+	w = ParseUsage(map[string]any{
+		"five_hour": map[string]any{"utilization": 42.0},
+		"seven_day": map[string]any{"utilization": 31.0},
+	})
+	if len(w) != 2 || w[0].Percent != 42 || w[1].Percent != 31 {
+		t.Fatalf("usage percent scale: %+v", w)
 	}
 }

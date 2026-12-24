@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -222,7 +223,41 @@ func (a *App) accountKey() string {
 	return a.Account
 }
 
+// cookieStorageNote is shown wherever a cookie is saved: cookies
+// are plaintext in a 0600 file. That stops other local users, but
+// not anyone with access to this user account, an unencrypted
+// disk image, or a backup of the home folder.
+const cookieStorageNote = "Cookie storage: plaintext in a private (0600) file on this device. " +
+	"Anyone with access to this user account can use it; keep the device encrypted " +
+	"and use the encrypted backup (claude backup) to move accounts."
+
+// fixCookiePerms tightens a too-open cookie file to 0600 and
+// reports what it did ("" when already private or not a file).
+func fixCookiePerms(path string) string {
+	if path == "" {
+		return ""
+	}
+	fi, err := os.Stat(path)
+	if err != nil || !fi.Mode().IsRegular() {
+		return ""
+	}
+	if fi.Mode().Perm()&0o077 == 0 {
+		return ""
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		return "Warning: cookie file " + disp(path) + " is readable by others and could not be tightened: " + disp(err.Error())
+	}
+	return "Note: tightened cookie file permissions to 0600: " + disp(path)
+}
+
 func (a *App) connect(account string) error {
+	cookiePath := a.CookieFile
+	if cookiePath == "" && account != "" {
+		cookiePath = transport.AccountFile(account)
+	}
+	if note := fixCookiePerms(cookiePath); note != "" {
+		fmt.Fprintln(os.Stderr, note)
+	}
 	cookie, err := transport.ResolveCookie(a.CookieFile, account)
 	if err != nil {
 		return err
@@ -271,12 +306,12 @@ func (a *App) header() {
 		}
 	}
 	p := a.palette()
-	for _, l := range render.Banner("Claude chat", "account: "+a.accountKey()+" · model: "+ModelLabel(a.Model, a.accountKey())+" · "+title, p, a.colorOn(), render.Width()) {
+	for _, l := range render.Banner("Claude chat", "account: "+disp(a.accountKey())+" · model: "+ModelLabel(a.Model, a.accountKey())+" · "+disp(title), p, a.colorOn(), render.Width()) {
 		fmt.Println(l)
 	}
 }
 func (a *App) statusLine() {
-	line := a.accountKey() + " · " + ModelLabel(a.Model, a.accountKey())
+	line := disp(a.accountKey()) + " · " + ModelLabel(a.Model, a.accountKey())
 	if a.usagePct != nil {
 		line += fmt.Sprintf(" · quota %.0f%%", *a.usagePct)
 	}
@@ -493,7 +528,7 @@ func setupWithIO(account, proxy string, u *setupIO) error {
 		}
 		transport.SaveWarp(warpMode, "")
 		os.Setenv("CLAUDE_WARP", warpMode)
-		u.println(render.OK("WARP: "+transport.WarpStatus(), p, u.color))
+		u.println(render.OK("WARP: "+disp(transport.WarpStatus()), p, u.color))
 		if warpMode != transport.WarpOff {
 			// WARP chosen with no explicit proxy: a stale saved
 			// proxy must not defeat it during validation.
@@ -512,7 +547,7 @@ func setupWithIO(account, proxy string, u *setupIO) error {
 					warpEndpoint = entered
 					transport.SaveWarp(warpMode, warpEndpoint)
 					os.Setenv("CLAUDE_WARP_PROXY", warpEndpoint)
-					u.println(render.OK("WARP: "+transport.WarpStatus(), p, u.color))
+					u.println(render.OK("WARP: "+disp(transport.WarpStatus()), p, u.color))
 				}
 			}
 			if !transport.WarpProxyReachable(warpEndpoint) {
@@ -588,9 +623,9 @@ func setupWithIO(account, proxy string, u *setupIO) error {
 		}
 		if email != "" {
 			if updated {
-				u.println(render.OK("Existing account updated: "+email, p, u.color))
+				u.println(render.OK("Existing account updated: "+disp(email), p, u.color))
 			} else {
-				u.println(render.OK("Account: "+email, p, u.color))
+				u.println(render.OK("Account: "+disp(email), p, u.color))
 			}
 		}
 		content := it.session
@@ -631,16 +666,23 @@ func setupWithIO(account, proxy string, u *setupIO) error {
 		proxyShown = "sidecar " + imp
 	}
 	u.println(render.OK("Setup complete.", p, u.color))
+	u.println(render.Hint(cookieStorageNote, p, u.color, u.width)...)
 	u.println(render.Panel([][2]string{
-		{"Account", strings.Join(savedLabels, ", ")},
+		{"Account", disp(strings.Join(savedLabels, ", "))},
 		{"Proxy", proxyShown},
-		{"WARP", transport.WarpStatus()},
+		{"WARP", disp(transport.WarpStatus())},
 		{"Chat", SelfCmd() + " --account " + savedNames[0]},
 		{"API", SelfCmd() + " serve"},
 		{"Health", SelfCmd() + " accounts"},
 	}, p, u.color, u.width)...)
 	return nil
 }
+
+// errStopped marks a reply the user interrupted (Ctrl+C). The
+// partial text is not a complete reply: Send must not record it
+// in the transcript, mark the account used, or run agent actions
+// from it.
+var errStopped = errors.New("stopped by user")
 
 // ---- sending with pool ----
 type sendResult struct {
@@ -713,7 +755,7 @@ func (a *App) sendOnce(prompt string) (*sendResult, error) {
 			codeLines = append(codeLines, line)
 			return
 		}
-		for _, l := range render.Line(line, p, a.colorOn(), render.Width()) {
+		for _, l := range render.Line(disp(line), p, a.colorOn(), render.Width()) {
 			fmt.Println(l)
 		}
 	}
@@ -752,8 +794,8 @@ func (a *App) sendOnce(prompt string) (*sendResult, error) {
 	}
 	if err != nil {
 		if ctx.Err() == context.Canceled {
-			fmt.Println(a.dim("[stopped]"))
-			return res, nil
+			fmt.Println(a.dim("[stopped - partial reply not saved]"))
+			return res, errStopped
 		}
 		return res, err
 	}
@@ -762,7 +804,7 @@ func (a *App) sendOnce(prompt string) (*sendResult, error) {
 	a.lastSummary = res.summary
 	if a.Think == "on" && res.thinking != "" {
 		fmt.Println(a.dim("[thinking]"))
-		fmt.Println(a.dim(res.thinking))
+		fmt.Println(a.dim(disp(res.thinking)))
 	} else if a.Think == "summary" && (res.summary != "" || res.thinking != "") {
 		fmt.Println(a.dim(fmt.Sprintf("▸ Thought for %ds · /expand", int(time.Since(start).Seconds()))))
 	}
@@ -776,7 +818,7 @@ func (a *App) printCode(lines []string) {
 		show = lines[:8]
 	}
 	for _, l := range show {
-		fmt.Println("  " + render.Highlight(l, p, a.colorOn()))
+		fmt.Println("  " + render.Highlight(disp(l), p, a.colorOn()))
 	}
 	if len(lines) > 8 {
 		fmt.Println(a.dim(fmt.Sprintf("  ▸ %d more lines · /expand", len(lines)-8)))
@@ -813,26 +855,42 @@ func (a *App) spinner(start time.Time) func() {
 	}
 }
 
-func (a *App) refreshUsageReset() {
-	org, err := a.resolveOrg()
-	if err != nil {
-		return
-	}
-	windows, err := a.client.Usage(context.Background(), org)
-	if err != nil {
-		return
-	}
+// applyUsageWindows replaces (never merges with) the previous
+// account's usage state: resetEpoch/usagePct are per-account, so
+// stale values from an earlier account must not bench or label
+// the current one.
+func (a *App) applyUsageWindows(windows []transport.UsageWindow) {
+	a.resetEpoch = 0
+	a.usagePct = nil
 	for _, w := range windows {
-		if w.Percent >= 99 && w.ResetsAt != "" {
-			if t, err := time.Parse(time.RFC3339, w.ResetsAt); err == nil {
-				a.resetEpoch = t.Unix()
-			}
-		}
 		if a.usagePct == nil || w.Percent > *a.usagePct {
 			p := w.Percent
 			a.usagePct = &p
 		}
+		if w.Percent >= 99 && w.ResetsAt != "" {
+			if t, err := time.Parse(time.RFC3339, w.ResetsAt); err == nil && t.Unix() > a.resetEpoch {
+				a.resetEpoch = t.Unix()
+			}
+		}
 	}
+}
+
+func (a *App) refreshUsageReset() {
+	// Clear first: a failed refresh must not leave the previous
+	// account's reset epoch to be applied to this account.
+	a.resetEpoch = 0
+	a.usagePct = nil
+	org, err := a.resolveOrg()
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	windows, err := a.client.Usage(ctx, org)
+	if err != nil {
+		return
+	}
+	a.applyUsageWindows(windows)
 }
 
 // Send handles pool rotation: no primary, rotate, skip limited, recap.
@@ -846,6 +904,7 @@ func (a *App) Send(userText string) {
 		full = a.projectContext(userText) + "\n\n" + full
 	}
 	a.lastUser = userText
+	recapApplied := false
 	tried := map[string]bool{}
 	current := a.Account
 	firstTry := true
@@ -865,8 +924,8 @@ func (a *App) Send(userText string) {
 						tried[pick] = true
 						continue
 					}
-					full = a.withRecap(full)
-					a.poolNote("Pool: " + pick + ".")
+					full = a.withRecapOnce(full, &recapApplied)
+					a.poolNote("Pool: " + disp(pick) + ".")
 					current = pick
 				} else if firstTry && len(a.trans.Pairs) > 0 && a.conv == "" {
 					// resumed transcript on possibly different account
@@ -875,7 +934,7 @@ func (a *App) Send(userText string) {
 		}
 		if a.client == nil {
 			if err := a.connect(current); err != nil {
-				fmt.Println("Error:", err)
+				fmt.Println("Error:", disp(err.Error()))
 				return
 			}
 		}
@@ -893,6 +952,11 @@ func (a *App) Send(userText string) {
 			}
 			return
 		}
+		if errors.Is(err, errStopped) {
+			// Partial reply: not recorded, account not marked
+			// used, no agent actions run from truncated text.
+			return
+		}
 		te, isTE := err.(*transport.Error)
 		if isTE && te.Status == 429 && accounts.AutoswitchEnabled() && len(transport.ListAccounts()) > 1 {
 			a.refreshUsageReset()
@@ -907,11 +971,13 @@ func (a *App) Send(userText string) {
 				return
 			}
 			if err := a.switchTo(next); err != nil {
-				fmt.Println("Error:", err)
+				fmt.Println("Error:", disp(err.Error()))
 				return
 			}
-			a.poolNote("Pool: " + next + ".")
-			full = a.withRecap(userText)
+			a.poolNote("Pool: " + disp(next) + ".")
+			// Resend the FULL prompt (attachment + project
+			// context included), adding the recap once.
+			full = a.withRecapOnce(full, &recapApplied)
 			current = next
 			continue
 		}
@@ -922,7 +988,7 @@ func (a *App) Send(userText string) {
 				return
 			}
 		}
-		fmt.Println("Error sending message:", err)
+		fmt.Println("Error sending message:", disp(err.Error()))
 		if isNetworkErr(err) {
 			fmt.Println("Next: check the connection/VPN, or set a proxy: " + SelfCmd() + " setup (proxy step). Sidecar: " + sidecarHintText())
 		}
@@ -940,7 +1006,20 @@ func (a *App) withRecap(base string) string {
 	}
 	return recap + "\n" + base
 }
+
+// withRecapOnce adds the recap to a prompt being resent on a
+// different account, exactly once however many switches happen,
+// and never drops the attachment/project context already in base.
+func (a *App) withRecapOnce(base string, applied *bool) string {
+	if *applied {
+		return base
+	}
+	*applied = true
+	return a.withRecap(base)
+}
 func (a *App) switchTo(name string) error {
+	a.resetEpoch = 0
+	a.usagePct = nil
 	a.Account = name
 	a.CookieFile = ""
 	a.conv = ""
@@ -958,7 +1037,7 @@ func (a *App) printAllLimited() {
 	name, earliest := a.pool.EarliestReset()
 	if earliest > 0 {
 		fmt.Printf("All accounts are rate-limited. Earliest reset: %s (%s).\n",
-			name, time.Unix(earliest, 0).Format("15:04"))
+			disp(name), time.Unix(earliest, 0).Format("15:04"))
 		if earliest-time.Now().Unix() <= 120 {
 			fmt.Println("Reset is within 2 minutes; wait and retry.")
 		}
@@ -1017,8 +1096,8 @@ func (a *App) agentLoop(reply string) {
 					results = append(results, "edit "+act.Path+": "+err.Error())
 					continue
 				}
-				fmt.Println(diff)
-				if !a.approve("Apply this change to " + act.Path + "?") {
+				fmt.Println(diff) // Diff output is display-sanitized
+				if !a.approve("Apply this change to " + disp(act.Path) + "?") {
 					results = append(results, "edit "+act.Path+": refused by user")
 					continue
 				}
@@ -1028,13 +1107,13 @@ func (a *App) agentLoop(reply string) {
 					results = append(results, "edit "+act.Path+": applied")
 				}
 			case "run":
-				fmt.Println(a.dim("$ " + act.Command))
+				fmt.Println(a.dim("$ " + disp(act.Command)))
 				if !a.approve("Run this command?") {
 					results = append(results, "run: refused by user")
 					continue
 				}
 				out := agent.RunCommand(a.Root, act.Command, 60*time.Second)
-				fmt.Println(out)
+				fmt.Println(disp(out))
 				results = append(results, "Command output:\n"+out)
 			}
 		}
@@ -1043,7 +1122,9 @@ func (a *App) agentLoop(reply string) {
 		}
 		res, err := a.sendOnce("Tool results:\n" + strings.Join(results, "\n\n"))
 		if err != nil {
-			fmt.Println("Error:", err)
+			if !errors.Is(err, errStopped) {
+				fmt.Println("Error:", disp(err.Error()))
+			}
 			return
 		}
 		a.lastReply = res.text
@@ -1055,7 +1136,7 @@ func (a *App) agentLoop(reply string) {
 // ---- commands ----
 func (a *App) Run() error {
 	if err := a.connect(a.Account); err != nil {
-		fmt.Println(err)
+		fmt.Println(disp(err.Error()))
 		fmt.Println("\nNo account yet. Add one:")
 		fmt.Println("  [1/3] Open claude.ai in your browser (signed in).")
 		fmt.Println("  [2/3] Copy the sessionKey cookie value.")
@@ -1152,10 +1233,10 @@ func (a *App) command(line string) bool {
 	case "/expand":
 		if a.lastThinking != "" {
 			fmt.Println(a.dim("[thinking]"))
-			fmt.Println(a.dim(a.lastThinking))
+			fmt.Println(a.dim(disp(a.lastThinking)))
 		}
 		if a.lastReply != "" {
-			fmt.Println(render.Markdown(a.lastReply, a.palette(), a.colorOn(), render.Width()))
+			fmt.Println(render.Markdown(disp(a.lastReply), a.palette(), a.colorOn(), render.Width()))
 		}
 		if a.lastReply == "" && a.lastThinking == "" {
 			fmt.Println("Nothing to expand yet.")
@@ -1219,19 +1300,27 @@ func (a *App) command(line string) bool {
 	case "/unhide":
 		a.cmdHide(arg, false)
 	case "/project":
-		if arg == "off" {
+		// Project mode defaults off and is enabled only by an
+		// explicit "/project on"; a bare or unknown argument
+		// never turns it on.
+		switch arg {
+		case "off":
 			a.Project = false
 			fmt.Println("Project mode: off")
-		} else {
+		case "on":
 			a.Project = true
-			fmt.Println("Project mode: on (" + a.Root + ")")
+			fmt.Println("Project mode: on (" + disp(a.Root) + ")")
 			fmt.Println("Edits and commands need your approval. Sensitive files are never sent.")
+		case "":
+			fmt.Println("Project mode:", onOff(a.Project), "- set: /project on | off")
+		default:
+			fmt.Println("Use: /project on | off")
 		}
 	case "/git":
-		fmt.Println(agent.Git(a.Root, "status", "--short"))
-		fmt.Println(agent.Git(a.Root, "diff", "--stat"))
+		fmt.Println(disp(agent.Git(a.Root, "status", "--short")))
+		fmt.Println(disp(agent.Git(a.Root, "diff", "--stat")))
 	default:
-		fmt.Printf("Unknown command: %s. Type /help.\n", cmd)
+		fmt.Printf("Unknown command: %s. Type /help.\n", disp(cmd))
 		if matches := Complete(cmd); len(matches) > 0 {
 			for _, m := range matches {
 				for _, c := range SlashCommands {
@@ -1287,10 +1376,10 @@ func (a *App) cmdExport(arg string) {
 		sb.WriteString("You: " + p.User + "\n\nClaude: " + p.Reply + "\n\n")
 	}
 	if err := config.WritePrivate(path, []byte(sb.String())); err != nil {
-		fmt.Println("Error:", err)
+		fmt.Println("Error:", disp(err.Error()))
 		return
 	}
-	fmt.Println("Saved:", path)
+	fmt.Println("Saved:", disp(path))
 }
 func (a *App) cmdAttach(arg string) {
 	if arg == "" {
@@ -1303,7 +1392,7 @@ func (a *App) cmdAttach(arg string) {
 	}
 	b, err := os.ReadFile(arg)
 	if err != nil {
-		fmt.Println("Error:", err)
+		fmt.Println("Error:", disp(err.Error()))
 		return
 	}
 	if len(b) > 65536 {
@@ -1318,7 +1407,7 @@ func (a *App) cmdAttach(arg string) {
 	}
 	a.attachText = string(b)
 	a.attachName = filepath.Base(arg)
-	fmt.Println("Attached:", a.attachName, "(sent with your next message)")
+	fmt.Println("Attached:", disp(a.attachName), "(sent with your next message)")
 }
 func (a *App) cmdStyle(arg string) {
 	if arg == "" {
@@ -1380,7 +1469,7 @@ func (a *App) cmdModel(arg string) {
 						if m.Default {
 							state += ", default"
 						}
-						fmt.Printf("  %-36s %-14s %s\n", m.ID, m.DisplayNameOrID(), state)
+						fmt.Printf("  %-36s %-14s %s\n", disp(m.ID), disp(m.DisplayNameOrID()), disp(state))
 					}
 					fmt.Println("Live from Claude for this account.")
 					return
@@ -1406,31 +1495,28 @@ func (a *App) cmdModel(arg string) {
 func (a *App) cmdUsage() {
 	org, err := a.resolveOrg()
 	if err != nil {
-		fmt.Println("Error:", err)
+		fmt.Println("Error:", disp(err.Error()))
 		return
 	}
 	windows, err := a.client.Usage(context.Background(), org)
 	if err != nil {
-		fmt.Println("Usage unavailable:", err)
+		fmt.Println("Usage unavailable:", disp(err.Error()))
 		return
 	}
 	if len(windows) == 0 {
 		fmt.Println("No usage data returned.")
 		return
 	}
+	a.applyUsageWindows(windows)
 	for _, w := range windows {
 		bar := usageBar(w.Percent)
 		reset := ""
 		if w.ResetsAt != "" {
 			if t, err := time.Parse(time.RFC3339, w.ResetsAt); err == nil {
 				reset = " resets " + t.Local().Format("Mon 15:04") + " (in " + countdown(time.Until(t)) + ")"
-				if a.usagePct == nil || w.Percent > *a.usagePct {
-					p := w.Percent
-					a.usagePct = &p
-				}
 			}
 		}
-		fmt.Printf("  %-12s %s %.0f%%%s\n", w.Name, bar, w.Percent, reset)
+		fmt.Printf("  %-12s %s %.0f%%%s\n", disp(w.Name), bar, w.Percent, reset)
 	}
 }
 func usageBar(pct float64) string {
@@ -1458,19 +1544,19 @@ func countdown(d time.Duration) string {
 func (a *App) cmdAccount() {
 	orgs, err := a.client.Organizations(context.Background())
 	if err != nil {
-		fmt.Println("Error:", err)
+		fmt.Println("Error:", disp(err.Error()))
 		return
 	}
 	fmt.Println("Account:", a.accountKey())
 	for _, o := range orgs {
 		if len(o.Capabilities) > 0 {
-			fmt.Println("Capabilities:", strings.Join(o.Capabilities, ", "))
+			fmt.Println("Capabilities:", disp(strings.Join(o.Capabilities, ", ")))
 		}
 		if o.Plan != "" {
-			fmt.Println("Plan:", o.Plan)
+			fmt.Println("Plan:", disp(o.Plan))
 		}
 		if o.RateLimit != "" {
-			fmt.Println("Rate limit tier:", o.RateLimit)
+			fmt.Println("Rate limit tier:", disp(o.RateLimit))
 		}
 	}
 	a.cmdUsage()
@@ -1515,7 +1601,7 @@ func (a *App) cmdAccounts(arg string) {
 		return
 	}
 	if err := a.switchTo(arg); err != nil {
-		fmt.Println("Error:", err)
+		fmt.Println("Error:", disp(err.Error()))
 		return
 	}
 	accounts.MarkPosition(arg)
@@ -1636,12 +1722,12 @@ func (a *App) cmdAutoswitch(arg string) {
 func (a *App) cmdList(arg, search string) {
 	org, err := a.resolveOrg()
 	if err != nil {
-		fmt.Println("Error:", err)
+		fmt.Println("Error:", disp(err.Error()))
 		return
 	}
 	convs, err := a.client.ListConversations(context.Background(), org)
 	if err != nil {
-		fmt.Println("Error:", err)
+		fmt.Println("Error:", disp(err.Error()))
 		return
 	}
 	a.listed = nil
@@ -1671,7 +1757,7 @@ func (a *App) cmdList(arg, search string) {
 		if title == "" {
 			title = "(untitled)"
 		}
-		fmt.Printf("%3d. %s\n", i+1, title)
+		fmt.Printf("%3d. %s\n", i+1, disp(title))
 	}
 	fmt.Println("Open with /open <n>.")
 }
@@ -1712,7 +1798,7 @@ func (a *App) cmdOpen(arg string) {
 			a.trans.Save()
 		}
 	}
-	fmt.Println("Opened:", orDefault(a.convTitle, "(untitled)"))
+	fmt.Println("Opened:", disp(orDefault(a.convTitle, "(untitled)")))
 }
 func (a *App) cmdRename(arg string) {
 	fields := strings.Fields(arg)
@@ -1720,7 +1806,7 @@ func (a *App) cmdRename(arg string) {
 		if c, ok := a.listedAt(fields[0]); ok {
 			title := strings.TrimSpace(strings.TrimPrefix(arg, fields[0]))
 			config.Set("title_"+c.UUID, title)
-			fmt.Println("Renamed (local only):", title)
+			fmt.Println("Renamed (local only):", disp(title))
 			return
 		}
 	}
@@ -1730,7 +1816,7 @@ func (a *App) cmdRename(arg string) {
 	}
 	a.convTitle = arg
 	config.Set("title_"+a.conv, arg)
-	fmt.Println("Renamed (local only):", arg)
+	fmt.Println("Renamed (local only):", disp(arg))
 }
 func (a *App) cmdHide(arg string, hide bool) {
 	target := a.conv

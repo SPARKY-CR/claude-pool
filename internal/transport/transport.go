@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"claude/internal/config"
@@ -165,36 +166,100 @@ func SaveProxy(raw string) error {
 	return config.Set("proxy", raw)
 }
 
+// socksHandshakeTimeout bounds the SOCKS5 greeting/auth/connect
+// exchange when the caller's ctx has no (or a later) deadline. A
+// proxy that accepts TCP but never answers must not hang a request
+// forever (C-02). A var so tests can shrink it.
+var socksHandshakeTimeout = 15 * time.Second
+
 func socksDial(proxyURL *url.URL, remoteDNS bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, portStr, err := net.SplitHostPort(addr)
 		if err != nil {
 			return nil, err
 		}
-		port, _ := strconv.Atoi(portStr)
-		conn, err := netutil.DialContext(ctx, "tcp", proxyURL.Host)
-		if err != nil {
-			return nil, err
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return nil, fmt.Errorf("proxy: bad port %q", portStr)
 		}
-		fail := func(e error) (net.Conn, error) { conn.Close(); return nil, e }
 		user := ""
 		pass := ""
 		if proxyURL.User != nil {
 			user = proxyURL.User.Username()
 			pass, _ = proxyURL.User.Password()
 		}
+		// SOCKS5 length fields are one byte; reject instead of
+		// wrapping byte(len(...)) into a corrupt handshake (C-25).
+		if len(user) > 255 || len(pass) > 255 {
+			return nil, fmt.Errorf("proxy: username/password too long")
+		}
+		if remoteDNS && net.ParseIP(host) == nil && len(host) > 255 {
+			return nil, fmt.Errorf("proxy: hostname too long")
+		}
+		conn, err := netutil.DialContext(ctx, "tcp", proxyURL.Host)
+		if err != nil {
+			return nil, err
+		}
+		// Bound the whole handshake: the earlier of the ctx
+		// deadline and socksHandshakeTimeout from now. A watcher
+		// also closes the conn on ctx cancellation without a
+		// deadline (client disconnect), which a deadline alone
+		// cannot express. Both are undone before returning a
+		// usable conn.
+		deadline := time.Now().Add(socksHandshakeTimeout)
+		if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+			deadline = dl
+		}
+		_ = conn.SetDeadline(deadline)
+		done := make(chan struct{})
+		defer close(done)
+		go func() {
+			select {
+			case <-ctx.Done():
+				conn.Close()
+			case <-done:
+			}
+		}()
+		fail := func(e error) (net.Conn, error) {
+			conn.Close()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, e
+		}
+		write := func(b []byte) error {
+			_, err := conn.Write(b)
+			return err
+		}
 		if user != "" {
-			conn.Write([]byte{5, 2, 0, 2})
+			err = write([]byte{5, 2, 0, 2})
 		} else {
-			conn.Write([]byte{5, 1, 0})
+			err = write([]byte{5, 1, 0})
+		}
+		if err != nil {
+			return fail(err)
 		}
 		buf := make([]byte, 2)
 		if _, err := io.ReadFull(conn, buf); err != nil {
 			return fail(err)
 		}
+		if buf[0] != 5 {
+			return fail(fmt.Errorf("proxy refused (bad SOCKS version %d)", buf[0]))
+		}
 		if buf[1] == 2 {
-			conn.Write(append(append([]byte{1, byte(len(user))}, user...), append([]byte{byte(len(pass))}, pass...)...))
-			if _, err := io.ReadFull(conn, buf); err != nil || buf[1] != 0 {
+			if user == "" {
+				return fail(fmt.Errorf("proxy requires auth but none was given"))
+			}
+			auth := append([]byte{1, byte(len(user))}, user...)
+			auth = append(auth, byte(len(pass)))
+			auth = append(auth, pass...)
+			if err := write(auth); err != nil {
+				return fail(err)
+			}
+			if _, err := io.ReadFull(conn, buf); err != nil {
+				return fail(err)
+			}
+			if buf[1] != 0 {
 				return fail(fmt.Errorf("proxy auth failed"))
 			}
 		} else if buf[1] != 0 {
@@ -210,19 +275,31 @@ func socksDial(proxyURL *url.URL, remoteDNS bool) func(ctx context.Context, netw
 		} else if remoteDNS {
 			req = append([]byte{5, 1, 0, 3, byte(len(host))}, host...)
 		} else {
-			ips, err := netutil.LookupIP(ctx, "ip4", host)
+			// Local DNS (socks5://): resolve both families, not
+			// IPv4 only, so IPv6-only hosts still connect (C-25).
+			ips, err := netutil.LookupIP(ctx, "ip", host)
 			if err != nil || len(ips) == 0 {
 				return fail(fmt.Errorf("dns failed"))
 			}
-			req = append([]byte{5, 1, 0, 1}, ips[0].To4()...)
+			ip := ips[0]
+			if ip4 := ip.To4(); ip4 != nil {
+				req = append([]byte{5, 1, 0, 1}, ip4...)
+			} else {
+				req = append([]byte{5, 1, 0, 4}, ip.To16()...)
+			}
 		}
 		pb := make([]byte, 2)
 		binary.BigEndian.PutUint16(pb, uint16(port))
 		req = append(req, pb...)
-		conn.Write(req)
+		if err := write(req); err != nil {
+			return fail(err)
+		}
 		head := make([]byte, 4)
 		if _, err := io.ReadFull(conn, head); err != nil {
 			return fail(err)
+		}
+		if head[0] != 5 {
+			return fail(fmt.Errorf("proxy connect failed (bad SOCKS version %d)", head[0]))
 		}
 		if head[1] != 0 {
 			return fail(fmt.Errorf("proxy connect failed (%d)", head[1]))
@@ -235,17 +312,30 @@ func socksDial(proxyURL *url.URL, remoteDNS bool) func(ctx context.Context, netw
 			skip = 16
 		case 3:
 			lb := make([]byte, 1)
-			io.ReadFull(conn, lb)
+			if _, err := io.ReadFull(conn, lb); err != nil {
+				return fail(err)
+			}
 			skip = int(lb[0])
+		default:
+			return fail(fmt.Errorf("proxy connect failed (unknown address type %d)", head[3]))
 		}
-		io.CopyN(io.Discard, conn, int64(skip+2))
+		if _, err := io.CopyN(io.Discard, conn, int64(skip+2)); err != nil {
+			return fail(err)
+		}
+		// Handshake done: the conn must not inherit the
+		// handshake deadline (it would kill a long stream).
+		_ = conn.SetDeadline(time.Time{})
+		if ctx.Err() != nil {
+			return fail(ctx.Err())
+		}
 		return conn, nil
 	}
 }
 
 func httpClient(proxy string) (*http.Client, error) {
 	tr := &http.Transport{ForceAttemptHTTP2: true, DialContext: netutil.DialContext,
-		TLSHandshakeTimeout: 15 * time.Second, ResponseHeaderTimeout: 45 * time.Second}
+		TLSHandshakeTimeout: 15 * time.Second, ResponseHeaderTimeout: 45 * time.Second,
+		IdleConnTimeout: 90 * time.Second, MaxIdleConnsPerHost: 4}
 	if proxy != "" {
 		if !ValidProxy(proxy) {
 			return nil, &Error{Msg: "Error: bad proxy address. Use socks5h://127.0.0.1:1080 or http://host:port."}
@@ -411,6 +501,7 @@ type Client struct {
 	WarpProxy       string
 	WarpImpersonate string
 	warpHTTP        *http.Client
+	warpMu          sync.Mutex
 }
 
 func New(cookie, proxy string) (*Client, error) {
@@ -474,7 +565,13 @@ func (c *Client) SetProxy(p string) error {
 	if err != nil {
 		return err
 	}
+	old := c.HTTP
 	c.Proxy, c.HTTP = p, hc
+	if old != nil && old != hc {
+		// Reap the replaced transport's pooled connections and
+		// their goroutines instead of leaking them per switch.
+		old.CloseIdleConnections()
+	}
 	return nil
 }
 
@@ -510,12 +607,63 @@ func (c *Client) headers(req *http.Request, accept string, jsonBody bool) {
 	req.Header.Set("Cookie", c.Cookie)
 }
 
+// nonStreamTimeout bounds a whole non-streaming request
+// (headers + body) when the caller gave ctx no deadline. Without
+// it, a body that stalls after the headers hangs /usage, /models
+// and friends forever on context.Background() callers (C-12). An
+// explicit caller deadline is respected as-is. A var so tests can
+// shrink it. Streaming (Stream) uses an idle timeout instead: a
+// long reply is fine as long as bytes keep arriving.
+var nonStreamTimeout = 60 * time.Second
+
+// streamIdleTimeout bounds silence on a streaming response: no
+// bytes for this long (before headers or between events) aborts
+// the stream instead of hanging forever (C-12). Generous because
+// long thinking pauses are legitimate; Claude's own pings reset
+// it in practice. A var so tests can shrink it.
+var streamIdleTimeout = 120 * time.Second
+
+func nonStreamCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, nonStreamTimeout)
+}
+
+// cancelBody ties a derived ctx's cancel to body Close. Close
+// runs before cancel so the transport can still slurp a small
+// unread remainder and return the connection to the pool.
+type cancelBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+	once   sync.Once
+}
+
+func (b *cancelBody) Close() error {
+	var err error
+	b.once.Do(func() {
+		err = b.ReadCloser.Close()
+		b.cancel()
+	})
+	return err
+}
+
+// do is the non-streaming path: every caller reads a bounded
+// JSON/HTML body, so the whole exchange gets a deadline. Stream
+// bypasses do (it calls doRaw) and is idle-bounded instead.
 func (c *Client) do(ctx context.Context, method, path, accept string, payload any) (*http.Response, error) {
 	var payloadBytes []byte
 	if payload != nil {
 		payloadBytes, _ = json.Marshal(payload)
 	}
-	return c.doRaw(ctx, method, path, accept, payloadBytes, nil, false)
+	ctx, cancel := nonStreamCtx(ctx)
+	resp, err := c.doRaw(ctx, method, path, accept, payloadBytes, nil, false)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	resp.Body = &cancelBody{ReadCloser: resp.Body, cancel: cancel}
+	return resp, nil
 }
 
 // doRaw sends pre-marshaled bytes; gzipBody compresses them like
@@ -540,13 +688,18 @@ func (c *Client) doAttempt(ctx context.Context, method, path, accept string, pay
 	effProxy := c.Proxy
 	if viaWarp {
 		impersonate = c.WarpImpersonate
-		hc = c.warpHTTP
 		effProxy = c.WarpProxy
+		c.warpMu.Lock()
+		hc = c.warpHTTP
 		if hc == nil {
 			hc, err = httpClient(c.WarpProxy)
-			if err != nil {
-				return nil, err
+			if err == nil {
+				c.warpHTTP = hc
 			}
+		}
+		c.warpMu.Unlock()
+		if err != nil {
+			return nil, err
 		}
 	}
 	if impersonate != "" {
@@ -624,6 +777,8 @@ func (c *Client) doAttempt(ctx context.Context, method, path, accept string, pay
 }
 
 func (c *Client) getJSON(ctx context.Context, path string, out any) error {
+	ctx, cancel := nonStreamCtx(ctx)
+	defer cancel()
 	resp, err := c.do(ctx, "GET", path, "application/json", nil)
 	if err != nil {
 		return err
@@ -638,6 +793,8 @@ func (c *Client) getJSON(ctx context.Context, path string, out any) error {
 	return nil
 }
 func (c *Client) postJSON(ctx context.Context, path string, payload any, out any) error {
+	ctx, cancel := nonStreamCtx(ctx)
+	defer cancel()
 	resp, err := c.do(ctx, "POST", path, "application/json", payload)
 	if err != nil {
 		return err
@@ -789,7 +946,13 @@ type UsageWindow struct {
 }
 
 func ParseUsage(data map[string]any) []UsageWindow {
-	var out []UsageWindow
+	type raw struct {
+		name  string
+		u     float64
+		reset string
+	}
+	var raws []raw
+	percentScale := false
 	for name, v := range data {
 		m, ok := v.(map[string]any)
 		if !ok {
@@ -799,15 +962,33 @@ func ParseUsage(data map[string]any) []UsageWindow {
 		if !ok {
 			continue
 		}
-		pct := u
-		if u <= 1 {
-			pct = u * 100
-		}
 		reset, _ := m["resets_at"].(string)
 		if reset == "" {
 			reset, _ = m["reset_at"].(string)
 		}
-		out = append(out, UsageWindow{Name: name, Percent: pct, ResetsAt: reset})
+		raws = append(raws, raw{name, u, reset})
+		if u > 1 {
+			percentScale = true
+		}
+	}
+	// Decide the scale once per response, never per value (C-07):
+	// the old per-value rule (u <= 1 means fraction) mapped a
+	// percent-scale 1.0 (1%) to 100% while 1.5 stayed 1.5% --
+	// non-monotonic, and 100% benches the account. If any window
+	// is above 1 the response is percent-scale (0..100) and every
+	// window is read that way; if all are <= 1 it is fraction
+	// scale (0..1, as the message_limit windows send) and every
+	// window is scaled up. Either way ordering is preserved.
+	var out []UsageWindow
+	for _, r := range raws {
+		pct := r.u
+		if !percentScale {
+			pct = r.u * 100
+		}
+		if pct < 0 {
+			pct = 0
+		}
+		out = append(out, UsageWindow{Name: r.name, Percent: pct, ResetsAt: r.reset})
 	}
 	// stable order: five_hour, seven_day, rest
 	rank := func(n string) int {
@@ -821,7 +1002,7 @@ func ParseUsage(data map[string]any) []UsageWindow {
 	}
 	for i := 0; i < len(out); i++ {
 		for j := i + 1; j < len(out); j++ {
-			if rank(out[j].Name) < rank(out[i].Name) {
+			if rank(out[j].Name) < rank(out[i].Name) || (rank(out[j].Name) == rank(out[i].Name) && out[j].Name < out[i].Name) {
 				out[i], out[j] = out[j], out[i]
 			}
 		}
@@ -878,9 +1059,15 @@ func (e Event) SummaryDelta() string {
 	return ""
 }
 
+// maxSSELineBytes caps one SSE line. It is far above any real
+// delta (the old bufio.Scanner cap of 1 MiB aborted the whole
+// stream on a large tool result, C-16) but still bounds memory
+// against a broken upstream sending an endless line. A var so
+// tests can shrink it.
+var maxSSELineBytes = 64 << 20
+
 func ScanSSE(r io.Reader, fn func(Event)) error {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 65536), 1<<20)
+	br := bufio.NewReaderSize(r, 65536)
 	eventType := ""
 	var parts []string
 	flush := func() {
@@ -899,19 +1086,124 @@ func ScanSSE(r io.Reader, fn func(Event)) error {
 		parts = nil
 		eventType = ""
 	}
-	for sc.Scan() {
-		line := strings.TrimSuffix(sc.Text(), "\r")
-		switch {
-		case line == "":
+	for {
+		line, err := readSSELine(br)
+		if line != "" || err == nil {
+			line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
+			switch {
+			case line == "":
+				flush()
+			case strings.HasPrefix(line, "event:"):
+				eventType = strings.TrimSpace(line[6:])
+			case strings.HasPrefix(line, "data:"):
+				parts = append(parts, strings.TrimSpace(line[5:]))
+			}
+		}
+		if err != nil {
 			flush()
-		case strings.HasPrefix(line, "event:"):
-			eventType = strings.TrimSpace(line[6:])
-		case strings.HasPrefix(line, "data:"):
-			parts = append(parts, strings.TrimSpace(line[5:]))
+			if err == io.EOF {
+				return nil
+			}
+			return err
 		}
 	}
-	flush()
-	return sc.Err()
+}
+
+// readSSELine reads one \n-terminated line of any length up to
+// maxSSELineBytes, returning the line (with terminator) plus
+// io.EOF when the stream ends, possibly mid-line.
+func readSSELine(br *bufio.Reader) (string, error) {
+	var sb strings.Builder
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(frag) > 0 {
+			if sb.Len()+len(frag) > maxSSELineBytes {
+				return "", &Error{Msg: "Claude stream sent an oversized event; the reply was cut. Try again."}
+			}
+			sb.Write(frag)
+		}
+		switch err {
+		case nil:
+			return sb.String(), nil
+		case bufio.ErrBufferFull:
+			continue
+		default: // io.EOF or a read error, with any partial line
+			return sb.String(), err
+		}
+	}
+}
+
+// idleWatch cancels a stream ctx after a period with no bytes.
+// reset() is called on every chunk read (and once headers
+// arrive); fired reports whether the watch, not the caller,
+// ended the stream, so the error can say "stalled" plainly.
+type idleWatch struct {
+	mu      sync.Mutex
+	timer   *time.Timer
+	gen     int
+	fired   bool
+	stopped bool
+	timeout time.Duration
+	cancel  context.CancelFunc
+}
+
+func newIdleWatch(timeout time.Duration, cancel context.CancelFunc) *idleWatch {
+	w := &idleWatch{timeout: timeout, cancel: cancel}
+	w.mu.Lock()
+	w.scheduleLocked()
+	w.mu.Unlock()
+	return w
+}
+
+func (w *idleWatch) scheduleLocked() {
+	w.gen++
+	gen := w.gen
+	w.timer = time.AfterFunc(w.timeout, func() {
+		w.mu.Lock()
+		if w.stopped || gen != w.gen {
+			w.mu.Unlock()
+			return
+		}
+		w.fired = true
+		w.mu.Unlock()
+		w.cancel()
+	})
+}
+
+func (w *idleWatch) reset() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopped || w.fired {
+		return
+	}
+	w.timer.Stop()
+	w.scheduleLocked()
+}
+
+func (w *idleWatch) stop() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.stopped = true
+	w.timer.Stop()
+}
+
+func (w *idleWatch) hasFired() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.fired
+}
+
+type idleReader struct {
+	r io.Reader
+	w *idleWatch
+}
+
+func (r *idleReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	if n > 0 {
+		r.w.reset()
+	}
+	return n, err
 }
 
 type SendOptions struct {
@@ -944,14 +1236,34 @@ func (c *Client) Stream(ctx context.Context, org, conv, prompt string, opts Send
 		"Anthropic-Device-Id":           deviceID(),
 	}
 	path := "/api/organizations/" + url.PathEscape(org) + "/chat_conversations/" + url.PathEscape(conv) + "/completion"
+	// Idle-bounded, not total-bounded: silence before the headers
+	// or between events for streamIdleTimeout aborts the stream
+	// (C-12); a long reply with bytes flowing is untouched. The
+	// watch starts before the request so a sidecar/upstream that
+	// never sends headers is covered too.
+	parent := ctx
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	watch := newIdleWatch(streamIdleTimeout, cancel)
+	defer watch.stop()
 	resp, err := c.doRaw(ctx, "POST", path, "text/event-stream", payload, extra, true)
 	if err != nil {
+		if watch.hasFired() && parent.Err() == nil {
+			return &Error{Msg: "Claude stream stalled (no data). Try again."}
+		}
+		if parent.Err() != nil {
+			return parent.Err()
+		}
 		return err
 	}
 	defer resp.Body.Close()
-	if err := ScanSSE(resp.Body, fn); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	watch.reset()
+	if err := ScanSSE(&idleReader{r: resp.Body, w: watch}, fn); err != nil {
+		if watch.hasFired() && parent.Err() == nil {
+			return &Error{Msg: "Claude stream stalled (no data). Try again."}
+		}
+		if parent.Err() != nil {
+			return parent.Err()
 		}
 		return err
 	}

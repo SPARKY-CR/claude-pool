@@ -74,13 +74,13 @@ func AccountsHealth(args []string, account, proxy string) error {
 	printBanner("Claude accounts", "Read-only check (organizations + bootstrap); no chat quota spent.")
 	if render.Width() < 100 {
 		for _, r := range results {
-			fmt.Printf("%s  %s\n", r.Account, r.Status)
-			fmt.Printf("  email   %s\n", orDash(r.Email))
-			fmt.Printf("  model   %s\n", orDash(r.DefaultModel))
-			fmt.Printf("  limits  %s\n", windowsText(r.Windows))
+			fmt.Printf("%s  %s\n", disp(r.Account), disp(r.Status))
+			fmt.Printf("  email   %s\n", disp(orDash(r.Email)))
+			fmt.Printf("  model   %s\n", disp(orDash(r.DefaultModel)))
+			fmt.Printf("  limits  %s\n", disp(windowsText(r.Windows)))
 			fmt.Printf("  success %s   failure %s\n", timeText(r.LastSuccess), timeText(r.LastFailure))
 			if r.Reason != "" && r.Status != "ok" {
-				fmt.Printf("  reason  %s\n", r.Reason)
+				fmt.Printf("  reason  %s\n", disp(r.Reason))
 			}
 		}
 	} else {
@@ -88,13 +88,13 @@ func AccountsHealth(args []string, account, proxy string) error {
 			"ACCOUNT", "STATUS", "DEFAULT MODEL", "LIMIT WINDOWS", "LAST SUCCESS", "LAST FAILURE")
 		for _, r := range results {
 			fmt.Printf("%-14s %-11s %-24s %-28s %-17s %s\n",
-				trunc(r.Account, 14), r.Status, orDash(trunc(r.DefaultModel, 24)),
-				trunc(windowsText(r.Windows), 28), timeText(r.LastSuccess), timeText(r.LastFailure))
+				disp(trunc(r.Account, 14)), disp(r.Status), disp(orDash(trunc(r.DefaultModel, 24))),
+				disp(trunc(windowsText(r.Windows), 28)), timeText(r.LastSuccess), timeText(r.LastFailure))
 			if r.Email != "" {
-				fmt.Printf("%-14s email %s\n", "", r.Email)
+				fmt.Printf("%-14s email %s\n", "", disp(r.Email))
 			}
 			if r.Reason != "" && r.Status != "ok" {
-				fmt.Printf("%-14s %s\n", "", r.Reason)
+				fmt.Printf("%-14s %s\n", "", disp(r.Reason))
 			}
 		}
 	}
@@ -107,7 +107,7 @@ func AccountsHealth(args []string, account, proxy string) error {
 	}
 	if summary["cloudflare"] > 0 {
 		fmt.Println("Cloudflare-blocked: retry with --warp auto (local WARP proxy), --proxy socks5h://host:port or --impersonate http://127.0.0.1:8790")
-		fmt.Println("WARP: " + transport.WarpStatus())
+		fmt.Println("WARP: " + disp(transport.WarpStatus()))
 	}
 	if summary["invalid"] > 0 {
 		fmt.Println("Invalid accounts are skipped by the pool until a check finds them valid again.")

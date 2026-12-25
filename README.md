@@ -156,7 +156,10 @@ switch and you only see the result.
   `network`), default model, known limit windows and last
   success/failure. `--json` for scripts, `--account <name>` for one.
   An `invalid` account is skipped by the pool until a later check
-  finds it valid again; fix it with `claude setup`.
+  finds it valid again; fix it with `claude setup`. Only a 401 or a
+  403 that explicitly says the session is invalid/expired counts as
+  `invalid` — a bare 403 (Cloudflare/WAF/network block) is reported
+  as `cloudflare`/`network` and never benches the account.
 
 ## Controls inside the tool
 
@@ -250,9 +253,14 @@ Endpoints:
   `?cached=1` for the last known picture). Auth required. The
   gateway also checks in the background every 15 minutes
   (`account_health_interval_minutes` in config or
-  `CLAUDE_ACCOUNT_HEALTH_INTERVAL_MINUTES`; `0`/`off` disables),
+  `CLAUDE_ACCOUNT_HEALTH_INTERVAL_MINUTES`; `0`/`off` disables;
+  while any account is `invalid` it rechecks every 2 minutes so a
+  fixed account readmits quickly),
   logs status transitions only, and skips `invalid` accounts until
-  they validate again.
+  they validate again. At startup, account validation and catalog
+  refresh first wait (bounded, 15s) for a configured sidecar to
+  answer `/health` — `/health` reports degraded meanwhile — so
+  validation does not race a still-booting sidecar.
 - `GET /health` — deep liveness for the watchdog. Without the
   API key it returns status only (`{"status":"ok"}` / 503
   `{"status":"degraded"}`); with the key (`Authorization: Bearer`
@@ -482,8 +490,10 @@ atomic and file-locked.
 
 Official API fallback (off by default): set `official_fallback=on`
 in `~/.claude_cli.conf` (or `CLAUDE_OFFICIAL_FALLBACK=1`) and provide
-`ANTHROPIC_API_KEY`. If the web route then fails with auth/blocked
-(401/403) on every account, the request is retried on the official
+`ANTHROPIC_API_KEY`. If the web route then fails with proven
+auth-invalid (401, or 403 explicitly saying the session is dead —
+never a bare 403 WAF block) on every account, the request is
+retried on the official
 Anthropic API with native tools. It never triggers on rate limits,
 the cookie is never sent anywhere, and official usage is billed
 separately by Anthropic. `ANTHROPIC_BASE_URL` must be https

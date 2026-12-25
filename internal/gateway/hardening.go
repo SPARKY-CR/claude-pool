@@ -190,6 +190,51 @@ func (s *Server) probeSidecar(ctx context.Context, base string) bool {
 	return resp.StatusCode == http.StatusOK
 }
 
+const defaultSidecarReadyTimeout = 15 * time.Second
+
+// waitForSidecarReady polls a configured sidecar's /health until
+// it answers or the bounded timeout expires. Startup account
+// validation must not race a still-booting sidecar: validating
+// through a dead sidecar marks healthy accounts network/
+// cloudflare and benches nothing useful. Returns true when no
+// sidecar is configured or it answered; false on timeout (the
+// gateway then starts degraded and /health reports 503 until
+// the sidecar recovers -- it never hangs startup forever).
+func (s *Server) waitForSidecarReady(ctx context.Context) bool {
+	imp := s.impersonateURL()
+	if imp == "" {
+		return true
+	}
+	timeout := s.SidecarReadyTimeout
+	if timeout == 0 {
+		timeout = defaultSidecarReadyTimeout
+	}
+	if timeout < 0 {
+		return s.probeSidecar(ctx, imp)
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		if s.probeSidecar(ctx, imp) {
+			return true
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 || ctx.Err() != nil {
+			return false
+		}
+		wait := 250 * time.Millisecond
+		if remaining < wait {
+			wait = remaining
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
+	}
+}
+
 // handleHealth is the deep liveness check used by the watchdog:
 // 200 {"status":"ok",...} when the gateway (and the sidecar, when
 // configured) can serve; 503 {"status":"degraded",...} when the

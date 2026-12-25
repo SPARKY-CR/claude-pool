@@ -65,8 +65,13 @@ func Classify(err error) (status, reason string) {
 		switch {
 		case te.CF || (te.Status == 403 && strings.Contains(strings.ToLower(te.Msg), "cloudflare")):
 			return accounts.HealthCloudflare, "cloudflare challenge; fresh cf_clearance or sidecar/proxy needed"
-		case te.Status == 401 || te.Status == 403:
+		case transport.IsAuthInvalid(err):
+			// Only a 401 or a 403 with explicit session-dead
+			// evidence benches the account. A bare 403 is a
+			// WAF/network block until proven otherwise.
 			return accounts.HealthInvalid, "cookie invalid or expired; run setup with a fresh sessionKey"
+		case te.Status == 403:
+			return accounts.HealthNetwork, "forbidden (HTTP 403) without auth-invalid evidence; likely cloudflare/WAF or network block, cookie not proven dead"
 		case te.Status == 429:
 			return accounts.HealthLimited, "rate limited by Claude"
 		case te.Status == 404:
@@ -334,7 +339,9 @@ func validStatus(s string) bool {
 // account_health_interval_minutes; 0 or "off" disables. Default
 // 15 minutes: read-only and quota-free, so it is safe to leave on
 // and an invalid cookie is noticed (and skipped) without waiting
-// for a failed completion.
+// for a failed completion. Accounts found invalid are rechecked
+// sooner (see NextCheckDelay) so a fixed/transiently-benched
+// account readmits in ~2 minutes, not a full interval.
 func Interval() time.Duration {
 	for _, raw := range []string{
 		os.Getenv("CLAUDE_ACCOUNT_HEALTH_INTERVAL_MINUTES"),
@@ -359,4 +366,25 @@ func SortedNames(names []string) []string {
 	out := append([]string(nil), names...)
 	sort.Strings(out)
 	return out
+}
+
+// InvalidRecheckDelay is how soon an invalid account is
+// revalidated, regardless of the (longer) periodic interval.
+const InvalidRecheckDelay = 2 * time.Minute
+
+// NextCheckDelay is the wait before the next periodic check:
+// the configured interval normally, but InvalidRecheckDelay
+// when any account is currently invalid (never longer than the
+// interval, so a short configured interval still wins). A
+// disabled interval (<=0) stays disabled.
+func NextCheckDelay(results []Result, interval time.Duration) time.Duration {
+	if interval <= 0 {
+		return 0
+	}
+	for _, r := range results {
+		if r.Status == accounts.HealthInvalid && interval > InvalidRecheckDelay {
+			return InvalidRecheckDelay
+		}
+	}
+	return interval
 }

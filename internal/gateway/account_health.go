@@ -24,7 +24,9 @@ import (
 //
 // Periodic background checks run every health.Interval()
 // (default 15m, account_health_interval_minutes /
-// CLAUDE_ACCOUNT_HEALTH_INTERVAL_MINUTES, 0/off disables).
+// CLAUDE_ACCOUNT_HEALTH_INTERVAL_MINUTES, 0/off disables);
+// while any account is invalid the next check comes sooner
+// (health.InvalidRecheckDelay, 2m) so readmission is quick.
 
 // healthProbe resolves the account validator: Server override
 // (tests), else the real read-only probe through this gateway's
@@ -141,7 +143,7 @@ func (s *Server) startAccountHealthLoop() {
 		return
 	}
 	go func() {
-		run := func() {
+		run := func() []health.Result {
 			names := transport.ListAccounts()
 			timeout := s.shortTimeout()
 			if timeout <= 0 {
@@ -150,13 +152,16 @@ func (s *Server) startAccountHealthLoop() {
 			ctx, cancel := context.WithTimeout(context.Background(),
 				timeout*time.Duration(len(names)+1))
 			defer cancel()
-			s.checkAccounts(ctx)
+			return s.checkAccounts(ctx)
 		}
-		run()
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for range ticker.C {
-			run()
+		for {
+			results := run()
+			delay := health.NextCheckDelay(results, interval)
+			if delay <= 0 {
+				return
+			}
+			timer := time.NewTimer(delay)
+			<-timer.C
 		}
 	}()
 }

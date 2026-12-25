@@ -184,32 +184,79 @@ type logSink struct {
 }
 
 func (ls *logSink) openLocked() error {
+	// Never append through (or chmod) a symlinked log path: the
+	// target could be an unrelated file. Matches the sidecar
+	// and watchdog log handling.
+	if info, err := os.Lstat(ls.path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return os.ErrInvalid
+	}
+	// Append, never truncate: a restart must keep prior lines.
 	f, err := os.OpenFile(ls.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
 	os.Chmod(ls.path, 0o600)
 	ls.f = f
+	ls.size = 0
 	if info, err := f.Stat(); err == nil {
 		ls.size = info.Size()
 	}
 	return nil
 }
 
+func (ls *logSink) close() {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	if ls.f != nil {
+		ls.f.Close()
+		ls.f = nil
+	}
+}
+
+// resyncLocked reconciles ls.size / the open fd with the file
+// currently at ls.path. External rotation (watchdog
+// copy-truncate, rename+recreate) must not make us write into
+// the rotated copy or rotate early on a stale size.
+func (ls *logSink) resyncLocked() {
+	if ls.f == nil {
+		return
+	}
+	pathInfo, pathErr := os.Stat(ls.path)
+	fdInfo, fdErr := ls.f.Stat()
+	if fdErr != nil {
+		ls.f.Close()
+		ls.f = nil
+		return
+	}
+	if pathErr != nil || !os.SameFile(pathInfo, fdInfo) {
+		// Path was replaced/removed externally: reopen so new
+		// lines land in the current file, appending to it.
+		ls.f.Close()
+		ls.f = nil
+		return
+	}
+	ls.size = fdInfo.Size()
+}
+
 func (ls *logSink) write(line string) {
 	ls.mu.Lock()
 	defer ls.mu.Unlock()
+	ls.resyncLocked()
 	if ls.f == nil {
 		if err := ls.openLocked(); err != nil {
 			return
 		}
 	}
 	if ls.max > 0 && ls.size > 0 && ls.size+int64(len(line)) > ls.max {
-		// Rotate: keep one old copy, start a fresh file.
+		// Rotate: keep one old copy, start a fresh file. If
+		// the rename fails, reopen the original and keep
+		// appending -- rotation trouble must never wipe or
+		// drop the log.
 		ls.f.Close()
 		ls.f = nil
-		os.Rename(ls.path, ls.path+".1")
-		os.Chmod(ls.path+".1", 0o600)
+		if err := os.Rename(ls.path, ls.path+".1"); err == nil {
+			os.Chmod(ls.path+".1", 0o600)
+		}
 		if err := ls.openLocked(); err != nil {
 			return
 		}
@@ -236,6 +283,9 @@ func (s *Server) writeLog(line string) {
 	if path := s.logPath(); path != "" {
 		s.logMu.Lock()
 		if s.sink == nil || s.sink.path != path {
+			if s.sink != nil {
+				s.sink.close()
+			}
 			s.sink = &logSink{path: path, max: s.logMaxBytes()}
 		}
 		sink := s.sink

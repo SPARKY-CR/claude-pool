@@ -238,11 +238,26 @@ func TestRegressionOfficialFallbackOnlyOnAuthEverywhere(t *testing.T) {
 		t.Fatalf("official API hit %d times in non-auth cases", got)
 	}
 
-	// Control: auth failure on every account -> official fallback.
+	// Case 5: 401 + bare 403 (WAF block, no auth-invalid
+	// evidence) -> no official billing, no invalid bench.
 	setupHome(t, "a", "b")
 	s = official(&regressionRunner{errs: []error{
 		&transport.Error{Status: 401, Msg: "auth"},
 		&transport.Error{Status: 403, Msg: "blocked"},
+	}})
+	rec = post(t, s, "/v1/chat/completions", body, "test-key")
+	if rec.Code == 200 || strings.Contains(rec.Body.String(), "from-official") {
+		t.Fatalf("bare 403 must not use official fallback: %d %s", rec.Code, rec.Body.String())
+	}
+	if atomic.LoadInt32(&hits) != 0 {
+		t.Fatalf("official API hit %d times in bare-403 case", hits)
+	}
+
+	// Control: proven auth failure on every account -> official.
+	setupHome(t, "a", "b")
+	s = official(&regressionRunner{errs: []error{
+		&transport.Error{Status: 401, Msg: "auth"},
+		&transport.Error{Status: 403, Msg: "invalid session", AuthInvalid: true},
 	}})
 	rec = post(t, s, "/v1/chat/completions", body, "test-key")
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "from-official") {

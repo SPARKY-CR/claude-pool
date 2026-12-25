@@ -31,7 +31,12 @@ func TestClassifyAllStatuses(t *testing.T) {
 	}{
 		{nil, accounts.HealthOK},
 		{&transport.Error{Status: 401, Msg: "invalid"}, accounts.HealthInvalid},
-		{&transport.Error{Status: 403, Msg: "invalid"}, accounts.HealthInvalid},
+		{&transport.Error{Status: 403, Msg: "invalid", AuthInvalid: true}, accounts.HealthInvalid},
+		// Bare 403 (WAF/network) and generic "invalid" wording
+		// are not proof the cookie died.
+		{&transport.Error{Status: 403, Msg: "forbidden"}, accounts.HealthNetwork},
+		{&transport.Error{Status: 403, Msg: "invalid model"}, accounts.HealthNetwork},
+		{&transport.Error{Status: 403, Msg: "Cloudflare blocked"}, accounts.HealthCloudflare},
 		{&transport.Error{Status: 403, CF: true, Msg: "blocked"}, accounts.HealthCloudflare},
 		{&transport.Error{Status: 429, Msg: "limited"}, accounts.HealthLimited},
 		{&transport.Error{Status: 0, Msg: "Network error"}, accounts.HealthNetwork},
@@ -125,5 +130,32 @@ func TestCachedAndInterval(t *testing.T) {
 	t.Setenv("CLAUDE_ACCOUNT_HEALTH_INTERVAL_MINUTES", "5")
 	if Interval() != 5*time.Minute {
 		t.Fatalf("interval = %v", Interval())
+	}
+}
+
+func TestNextCheckDelayInvalidRechecksSooner(t *testing.T) {
+	ok := []Result{{Status: accounts.HealthOK}}
+	bad := []Result{{Status: accounts.HealthOK}, {Status: accounts.HealthInvalid}}
+	if got := NextCheckDelay(ok, 15*time.Minute); got != 15*time.Minute {
+		t.Fatalf("ok delay = %v, want interval", got)
+	}
+	if got := NextCheckDelay(bad, 15*time.Minute); got != 2*time.Minute {
+		t.Fatalf("invalid delay = %v, want 2m", got)
+	}
+	// A shorter configured interval still wins; disabled stays off;
+	// empty results use the interval (no busy loop).
+	if got := NextCheckDelay(bad, time.Minute); got != time.Minute {
+		t.Fatalf("short interval delay = %v", got)
+	}
+	if got := NextCheckDelay(bad, 0); got != 0 {
+		t.Fatalf("disabled delay = %v", got)
+	}
+	if got := NextCheckDelay(nil, 15*time.Minute); got != 15*time.Minute {
+		t.Fatalf("empty delay = %v", got)
+	}
+	// Cloudflare/network alone do not trigger the fast recheck.
+	cf := []Result{{Status: accounts.HealthCloudflare}, {Status: accounts.HealthNetwork}}
+	if got := NextCheckDelay(cf, 15*time.Minute); got != 15*time.Minute {
+		t.Fatalf("cf/network delay = %v", got)
 	}
 }

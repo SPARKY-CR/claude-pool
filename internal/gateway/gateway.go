@@ -132,6 +132,11 @@ type Server struct {
 	UpstreamTimeout time.Duration
 	ShortTimeout    time.Duration
 	HealthTimeout   time.Duration
+	// SidecarReadyTimeout bounds the startup wait for a
+	// configured sidecar to answer /health before account
+	// validation/catalog refresh begin (0 = default 15s,
+	// negative = do not wait). See waitForSidecarReady.
+	SidecarReadyTimeout time.Duration
 	// Pacer spaces upstream sends per account adaptively and
 	// Telemetry records every attempt for self-measured
 	// rate-limit timing (see pacing.go). Nil disables each;
@@ -528,7 +533,7 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 	// official fallback is only for auth/blocked on EVERY
 	// account. A 5xx/network error or any rate limit must never
 	// reach it (see official.go contract).
-	var authErr error      // 401/403 only
+	var authErr error      // proven auth-invalid only (401 / explicit 403)
 	var transientErr error // status 0 / 5xx
 	sawRateLimit := false  // any 429 attempt this request
 	convGone := false      // pinned conversation vanished; retry same account fresh
@@ -1052,6 +1057,15 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 					convGone = true
 					delete(tried, account)
 					continue
+				case te.Status == 403 && !transport.IsAuthInvalid(runErr):
+					// Bare 403: Cloudflare/WAF/network block, not
+					// proof the cookie died. Fail over as
+					// transient; never bench as invalid and
+					// never trigger the billed official fallback.
+					if transientErr == nil {
+						transientErr = runErr
+					}
+					continue
 				case te.Status == 0 || te.Status >= 500:
 					// Account-local failure (bad cookie file,
 					// proxy/sidecar down, upstream 5xx): try
@@ -1062,7 +1076,7 @@ func (s *Server) complete(ctx context.Context, req gwRequest, onText func(string
 						transientErr = runErr
 					}
 					continue
-				case te.Status == 401 || te.Status == 403:
+				case transport.IsAuthInvalid(runErr):
 					if authErr == nil {
 						authErr = runErr
 					}

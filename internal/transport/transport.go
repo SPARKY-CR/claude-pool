@@ -56,6 +56,12 @@ type Error struct {
 	Status     int
 	RetryAfter string
 	CF         bool
+	// AuthInvalid is set only on explicit evidence the session
+	// itself is dead (401, or a 403 body saying the session/
+	// cookie is invalid/expired or authentication is required).
+	// A bare 403 is usually Cloudflare/WAF/network, not a dead
+	// cookie, and must never bench the account as invalid.
+	AuthInvalid bool
 	// RateHeaders carries every rate-limit related response
 	// header (Retry-After, X-RateLimit-*, Anthropic-Ratelimit-*,
 	// RateLimit-*), so a reset time Claude ever sends is kept.
@@ -81,12 +87,52 @@ func RateLimitHeaders(h http.Header) map[string]string {
 
 func (e *Error) Error() string { return e.Msg }
 
+// authInvalidMarkers are explicit session-dead phrases. Generic
+// "invalid" is deliberately absent: "invalid model/request" 403s
+// say nothing about the cookie.
+var authInvalidMarkers = []string{
+	"invalid session", "session expired", "session has expired",
+	"session is expired", "invalid_session", "session_invalid",
+	"expired session", "invalid cookie", "cookie expired",
+	"invalid authentication", "authentication required",
+	"not authenticated", "unauthorized", "invalid credentials",
+	"login required", "please log in", "sign in to continue",
+	"sessionkey is invalid", "invalid sessionkey",
+}
+
+// AuthInvalidEvidence reports whether an upstream error body
+// explicitly says the session/cookie is dead.
+func AuthInvalidEvidence(body string) bool {
+	low := strings.ToLower(body)
+	for _, m := range authInvalidMarkers {
+		if strings.Contains(low, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsAuthInvalid reports whether err proves the cookie is dead:
+// a 401, or a 403 carrying explicit auth-invalid evidence.
+func IsAuthInvalid(err error) bool {
+	var te *Error
+	return errors.As(err, &te) &&
+		(te.Status == 401 || (te.Status == 403 && te.AuthInvalid))
+}
+
 func Diagnose(status int, cf bool, retry string) string {
+	return diagnose(status, cf, retry, false)
+}
+
+func diagnose(status int, cf bool, retry string, authInvalid bool) string {
 	if status == 403 && cf {
 		return "Cloudflare blocked the request. Copy a fresh cf_clearance cookie from the same browser and connection, then run setup."
 	}
-	if status == 401 || status == 403 {
+	if status == 401 || (status == 403 && authInvalid) {
 		return "The cookie is invalid or expired. Sign in again, copy a fresh sessionKey, then run setup."
+	}
+	if status == 403 {
+		return "Claude refused the request (HTTP 403). This is usually a Cloudflare/WAF or network block, not proof the cookie is dead. Try again, or copy a fresh cf_clearance cookie from the same browser and connection."
 	}
 	if status == 429 {
 		if retry != "" {
@@ -825,8 +871,9 @@ func (c *Client) doAttempt(ctx context.Context, method, path, accept string, pay
 		resp.Body.Close()
 		s := string(b)
 		cf := strings.Contains(s, "Just a moment") || strings.Contains(s, "challenge-platform") || strings.Contains(s, "cf-chl")
+		authInvalid := resp.StatusCode == 401 || AuthInvalidEvidence(s)
 		retry := resp.Header.Get("Retry-After")
-		return nil, &Error{Msg: Diagnose(resp.StatusCode, cf, retry), Status: resp.StatusCode, RetryAfter: retry, CF: cf, RateHeaders: RateLimitHeaders(resp.Header)}
+		return nil, &Error{Msg: diagnose(resp.StatusCode, cf, retry, authInvalid), Status: resp.StatusCode, RetryAfter: retry, CF: cf, AuthInvalid: authInvalid, RateHeaders: RateLimitHeaders(resp.Header)}
 	}
 	return resp, nil
 }

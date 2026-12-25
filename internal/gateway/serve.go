@@ -109,31 +109,33 @@ func Serve(host, port, apiKey, proxy string) error {
 	if !IsLoopbackHost(host) {
 		fmt.Println("  Warning: bound beyond localhost over plain HTTP (--allow-remote). The API key and all prompts/replies travel unencrypted and can be sniffed; anyone with the key can use your accounts. Use a TLS reverse proxy or SSH tunnel, and set CLAUDE_ALLOWED_HOSTS to your proxy hostname to keep the Host check strict.")
 	}
-	// Keep the model catalog fresh from Claude itself so a newly
-	// released model appears without a restart or code change.
-	// Each refresh is bounded so a hung upstream cannot pile up.
+	// Readiness: a configured sidecar may still be booting
+	// (watchdog/restart race). The HTTP listener starts now so
+	// /health can report degraded, but account validation and
+	// catalog refresh wait/retry the sidecar /health first,
+	// bounded -- validating through a dead sidecar would mark
+	// healthy accounts network/cloudflare. On timeout they run
+	// anyway (degraded), never hang startup forever.
 	go func() {
-		refresh := func() {
-			per := gw.shortTimeout()
-			if per <= 0 {
-				per = defaultShortTimeout
+		if imp := gw.impersonateURL(); imp != "" {
+			start := time.Now()
+			if gw.waitForSidecarReady(context.Background()) {
+				if waited := time.Since(start); waited > 300*time.Millisecond {
+					gw.logEvent(nil, "sidecar_ready", "sidecar", imp,
+						"waited_ms", waited.Milliseconds())
+				}
+			} else {
+				gw.logEvent(nil, "sidecar_wait_timeout", "sidecar", imp,
+					"waited_ms", time.Since(start).Milliseconds())
 			}
-			ctx, cancel := context.WithTimeout(context.Background(),
-				per*time.Duration(len(accounts)+1))
-			defer cancel()
-			gw.catalog(ctx, true)
 		}
-		refresh()
-		ticker := time.NewTicker(modelsTTL())
-		defer ticker.Stop()
-		for range ticker.C {
-			refresh()
-		}
+		// Periodic read-only account health checks (default
+		// 15m, invalid rechecked in 2m): a dead cookie is
+		// benched before a completion fails on it, and
+		// readmitted automatically when valid again.
+		gw.startAccountHealthLoop()
+		gw.refreshCatalogLoop(accounts)
 	}()
-	// Periodic read-only account health checks (default 15m):
-	// a dead cookie is benched before a completion fails on it,
-	// and readmitted automatically when valid again.
-	gw.startAccountHealthLoop()
 	gw.logEvent(nil, "startup",
 		"address", addr,
 		"accounts", len(accounts),
@@ -149,4 +151,27 @@ func Serve(host, port, apiKey, proxy string) error {
 		// the upstream timeout.
 	}
 	return srv.Serve(ln)
+}
+
+// refreshCatalogLoop keeps the model catalog fresh from Claude
+// itself so a newly released model appears without a restart or
+// code change. Each refresh is bounded so a hung upstream
+// cannot pile up.
+func (gw *Server) refreshCatalogLoop(accounts []string) {
+	refresh := func() {
+		per := gw.shortTimeout()
+		if per <= 0 {
+			per = defaultShortTimeout
+		}
+		ctx, cancel := context.WithTimeout(context.Background(),
+			per*time.Duration(len(accounts)+1))
+		defer cancel()
+		gw.catalog(ctx, true)
+	}
+	refresh()
+	ticker := time.NewTicker(modelsTTL())
+	defer ticker.Stop()
+	for range ticker.C {
+		refresh()
+	}
 }

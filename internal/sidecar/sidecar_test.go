@@ -1,10 +1,14 @@
 package sidecar
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestInstallHintTermux(t *testing.T) {
@@ -44,5 +48,50 @@ func TestEnsureMissingCurlCffiNote(t *testing.T) {
 	defer stop()
 	if url != "" || !strings.Contains(note, "curl_cffi") {
 		t.Fatalf("want clear missing-dep note, url=%q note=%q", url, note)
+	}
+}
+
+// An explicitly configured sidecar that is still booting is
+// waited for (bounded), not immediately abandoned.
+func TestEnsureExplicitWaitsForBootingSidecar(t *testing.T) {
+	var healthyFlag atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !healthyFlag.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer ts.Close()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CLAUDE_IMPERSONATE_URL", ts.URL)
+	old := explicitWaitTimeout
+	explicitWaitTimeout = 5 * time.Second
+	defer func() { explicitWaitTimeout = old }()
+	go func() {
+		time.Sleep(600 * time.Millisecond)
+		healthyFlag.Store(true)
+	}()
+	start := time.Now()
+	url, note, stop := Ensure()
+	defer stop()
+	if url != ts.URL || note != "" {
+		t.Fatalf("booting sidecar abandoned: url=%q note=%q", url, note)
+	}
+	if time.Since(start) < 500*time.Millisecond {
+		t.Fatal("Ensure did not wait/retry")
+	}
+
+	// Bounded: never-healthy explicit sidecar gives up in time.
+	healthyFlag.Store(false)
+	explicitWaitTimeout = 700 * time.Millisecond
+	start = time.Now()
+	url, note, stop = Ensure()
+	defer stop()
+	if url != "" || !strings.Contains(note, "not answering") {
+		t.Fatalf("down sidecar: url=%q note=%q", url, note)
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Fatalf("Ensure wait not bounded: %v", time.Since(start))
 	}
 }

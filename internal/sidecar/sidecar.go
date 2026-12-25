@@ -62,6 +62,32 @@ func ScriptPath() string {
 	return ""
 }
 
+// explicitWaitTimeout bounds how long Ensure waits for an
+// explicitly configured sidecar to start answering before
+// giving up on it for this run. A var so tests can shrink it.
+var explicitWaitTimeout = 10 * time.Second
+
+// waitHealthy polls url/health until it answers or timeout
+// expires. Account validation / serve must not race a sidecar
+// that is still booting (watchdog restart, second terminal).
+func waitHealthy(url string, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		if healthy(url) {
+			return true
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return false
+		}
+		wait := 200 * time.Millisecond
+		if remaining < wait {
+			wait = remaining
+		}
+		time.Sleep(wait)
+	}
+}
+
 func healthy(url string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
 	defer cancel()
@@ -84,10 +110,10 @@ func healthy(url string) bool {
 func Ensure() (string, string, func()) {
 	noop := func() {}
 	if explicit := transport.ResolveImpersonate(""); explicit != "" {
-		if healthy(explicit) {
+		if waitHealthy(explicit, explicitWaitTimeout) {
 			return explicit, "", noop
 		}
-		return "", "Sidecar configured at " + explicit + " but not answering; continuing direct. Start it: python3 lib/impersonate_proxy.py", noop
+		return "", "Sidecar configured at " + explicit + " but not answering after waiting; requests through it will fail until it starts. Start it: python3 lib/impersonate_proxy.py", noop
 	}
 	if os.Getenv("CLAUDE_IMPERSONATE_URL") == "off" {
 		return "", "", noop
@@ -134,17 +160,13 @@ func ensureInstance(port, upstream string) (string, string, func()) {
 	if err := cmd.Start(); err != nil {
 		return "", fmt.Sprintf("Sidecar failed to start (%v); continuing direct.", err), noop
 	}
-	deadline := time.Now().Add(8 * time.Second)
-	for time.Now().Before(deadline) {
-		if healthy(url) {
-			return url, "", func() {
-				if cmd.Process != nil {
-					cmd.Process.Kill()
-					cmd.Wait()
-				}
+	if waitHealthy(url, 8*time.Second) {
+		return url, "", func() {
+			if cmd.Process != nil {
+				cmd.Process.Kill()
+				cmd.Wait()
 			}
 		}
-		time.Sleep(200 * time.Millisecond)
 	}
 	cmd.Process.Kill()
 	cmd.Wait()
@@ -170,10 +192,10 @@ func EnsureWarp(mode, warpProxy string) (string, string, func()) {
 		// we cannot reroute it. The transport then guarantees
 		// WARP egress directly (on) or on block retry (auto).
 		note := "WARP " + mode + ": sidecar already configured at " + explicit + "; its upstream is unchanged (set IMPERSONATE_PROXY=" + warpProxy + " on it for sidecar+WARP)."
-		if healthy(explicit) {
+		if waitHealthy(explicit, explicitWaitTimeout) {
 			return explicit, note, noop
 		}
-		return "", note + " It is not answering; continuing without it.", noop
+		return "", note + " It is not answering after waiting; requests through it will fail until it starts.", noop
 	}
 	if os.Getenv("CLAUDE_IMPERSONATE_URL") == "off" {
 		return "", "WARP " + mode + " via " + transport.MaskProxy(warpProxy) + " (sidecar off).", noop

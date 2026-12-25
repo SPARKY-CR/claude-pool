@@ -20,7 +20,9 @@ import (
 // Official Anthropic API fallback. Off by default. It is used only when
 // explicitly enabled (config official_fallback=on or env
 // CLAUDE_OFFICIAL_FALLBACK=1), an ANTHROPIC_API_KEY is configured, and
-// the web route fails with auth/blocked (401/403) on every account --
+// the web route fails with proven auth-invalid (401, or 403 with
+// explicit session-dead evidence) on every account -- a bare 403
+// WAF/network block never bills the official API --
 // never for rate limits, which the pool already handles. The cookie is
 // never sent anywhere; this path uses only the official API key and is
 // billed separately by Anthropic.

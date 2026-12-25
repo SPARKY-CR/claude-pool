@@ -672,6 +672,22 @@ python3 lib/claude_wake_proxy.py --listen 8787 --upstream 8788 \
     --idle-seconds 1800
 ```
 
+### Verify an agent pass actually applied its fix
+
+A coding-agent pass can describe a fix in text without applying it
+and still look successful. `scripts/agent-pass.sh` (driving-tooling
+layer only; it never touches agent internals) snapshots the
+worktree before/after a pass and, when edits were expected but no
+file changed, relaunches once with an explicit "apply, do not just
+describe" instruction appended to a copy of the prompt. A second
+talk-only pass exits 3 instead of pretending success:
+
+```sh
+scripts/agent-pass.sh --dir /path/to/repo --prompt-file task.md -- \
+  your-agent-command   # prompt path arrives as $AGENT_PASS_PROMPT_FILE
+scripts/agent-pass.sh --no-expect-changes --dir . -- review-command
+```
+
 Gateway limits, honestly:
 
 - Tool calling is prompt-based, not native: the model is instructed

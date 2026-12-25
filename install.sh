@@ -237,6 +237,7 @@ main() {
   if [ -f "$stage/lib/impersonate_proxy.py" ]; then
     install -m 0644 "$stage/lib/impersonate_proxy.py" "$install_dir/lib/impersonate_proxy.py"
     install -m 0755 "$stage/lib/claude-gateway-watchdog.sh" "$install_dir/lib/claude-gateway-watchdog.sh" 2>/dev/null || true
+    install -m 0644 "$stage/lib/claude_wake_proxy.py" "$install_dir/lib/claude_wake_proxy.py" 2>/dev/null || true
   else
     install -m 0644 "$stage/impersonate_proxy.py" "$install_dir/lib/impersonate_proxy.py"
     install -m 0755 "$stage/claude-gateway-watchdog.sh" "$install_dir/lib/claude-gateway-watchdog.sh" 2>/dev/null || true

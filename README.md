@@ -655,6 +655,23 @@ log to `~/.claude_gateway.log`; set `CLAUDE_GATEWAY_LOG_STDOUT=off`
 in the watchdog's environment if you do not want the stdout copy
 in `logs/gateway.log` as well.
 
+### On-demand instead of always-on: wake proxy
+
+If you do not want a watchdog polling all day, run the gateway on a
+private port (e.g. 8788) and put `lib/claude_wake_proxy.py` on the
+public port (8787). The proxy sleeps in `accept()` -- no polling,
+near-zero CPU. The first connection runs your start command, waits
+for `/health`, then forwards; after `--idle-seconds` (default 1800)
+with no active connection it runs your stop command. Trade-off: the
+first request after idle waits for startup (seconds); the rest are
+unaffected.
+
+```sh
+python3 lib/claude_wake_proxy.py --listen 8787 --upstream 8788 \
+    --start-cmd ./start-gateway.sh --stop-cmd ./stop-gateway.sh \
+    --idle-seconds 1800
+```
+
 Gateway limits, honestly:
 
 - Tool calling is prompt-based, not native: the model is instructed

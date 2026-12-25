@@ -32,8 +32,8 @@ if [ "${CI:-}" = "true" ] || [ "${RUN_CHECKS:-}" = "1" ]; then
   else
     go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
   fi
-  python3 -m py_compile impersonate_proxy.py sync_hermes_models.py
-  python3 -m unittest test_impersonate_proxy test_sync_hermes_models
+  python3 -m py_compile impersonate_proxy.py sync_hermes_models.py claude_wake_proxy.py
+  python3 -m unittest test_impersonate_proxy test_sync_hermes_models test_claude_wake_proxy
   bash -n install.sh claude-gateway-watchdog.sh
   bash ci/test-next-version.sh
   bash ci/test-install.sh
@@ -64,7 +64,7 @@ for target in "${TARGETS[@]}"; do
   CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
     go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
     -o "$stage/$bin" ./cmd/claude
-  cp impersonate_proxy.py claude-gateway-watchdog.sh "$stage/lib/"
+  cp impersonate_proxy.py claude-gateway-watchdog.sh claude_wake_proxy.py "$stage/lib/"
   cp sync_hermes_models.py install.sh README.md LICENSE SECURITY.md "$stage/"
   if [ "$goos" = "windows" ]; then
     (cd "$OUT" && zip -qr "$name.zip" "$name")

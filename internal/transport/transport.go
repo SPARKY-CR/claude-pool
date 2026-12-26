@@ -202,6 +202,61 @@ func ResolveProxy(explicit string) string {
 	}
 	return ""
 }
+
+// GlobalProxy is the one proxy for every account, set once with
+// `claude proxy <url>` (or CLAUDE_PROXY / saved config). Setup
+// never asks for it per account.
+func GlobalProxy() string { return ResolveProxy("") }
+
+// AccountProxy returns the per-account override ("" = none set,
+// "off" = direct for this account only).
+func AccountProxy(account string) string {
+	if account == "" {
+		return ""
+	}
+	return strings.TrimSpace(config.Get("proxy_" + account))
+}
+
+// SaveAccountProxy sets/clears one account's override. "off"
+// forces direct for that account; "" removes the override so the
+// global proxy applies again.
+func SaveAccountProxy(account, raw string) error {
+	if account == "" {
+		return &Error{Msg: "Error: account name required for a per-account proxy."}
+	}
+	if raw != "" && raw != "off" && !ValidProxy(raw) {
+		return &Error{Msg: "Error: bad proxy address. Use socks5h://127.0.0.1:1080 or http://host:port."}
+	}
+	return config.Set("proxy_"+account, raw)
+}
+
+// ResolveAccountProxy: explicit --proxy for this run wins, then
+// the account's own override, then the one global proxy.
+func ResolveAccountProxy(account, explicit string) string {
+	if explicit != "" {
+		return ResolveProxy(explicit)
+	}
+	if v := AccountProxy(account); v != "" {
+		if v == "off" || v == "none" {
+			return ""
+		}
+		if ValidProxy(v) {
+			return v
+		}
+		return ""
+	}
+	return GlobalProxy()
+}
+
+// ProxyStatus is the one-line global proxy display for
+// setup/serve/accounts.
+func ProxyStatus() string {
+	if v := GlobalProxy(); v != "" {
+		return MaskProxy(v) + " (global, all accounts; change: claude proxy <url|off>)"
+	}
+	return "off (global; set once for all accounts: claude proxy socks5h://host:port)"
+}
+
 func SaveProxy(raw string) error {
 	if raw == "" || raw == "off" {
 		os.Remove(config.ProxyPath())

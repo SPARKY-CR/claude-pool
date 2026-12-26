@@ -601,10 +601,13 @@ setup usually listens on `socks5h://127.0.0.1:1081`, not the
 warp-cli default 40000. Setup probes the endpoint before
 validating: if it does not answer, setup asks for the right
 address, and WARP `on` with no reachable proxy fails with a
-clear error instead of a Cloudflare-block message. Choosing
-WARP (or no proxy) in setup also clears any stale saved proxy,
-so it cannot silently override WARP during validation. An explicit `--proxy`
-always wins over WARP. In auto mode only a Cloudflare block is
+clear error instead of a Cloudflare-block message. The proxy is global: set it once with
+`claude proxy socks5h://host:port` (or `claude proxy off`) and
+every account uses it; setup never asks for a proxy per
+account, it only shows the global one. One account can differ:
+`claude proxy --account NAME <url|off|clear>`. An explicit
+`--proxy` for a single run always wins over WARP and the
+global proxy. In auto mode only a Cloudflare block is
 retried through WARP, once; rate limits, bad cookies and
 network errors are not. With the sidecar available, on/auto
 keep the browser fingerprint (auto uses a second sidecar on

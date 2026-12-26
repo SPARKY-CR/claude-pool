@@ -47,35 +47,29 @@ func fakeIO(hidden, visible []string) (*setupIO, *bytes.Buffer, *[]string) {
 	return u, out, &visiblePrompts
 }
 
-func TestSetupProxyVisibleAndMasked(t *testing.T) {
+// Setup never asks for a proxy: the global one (set once with
+// `claude proxy`) is shown masked and used for validation.
+func TestSetupDoesNotAskProxyShowsGlobal(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("CLAUDE_IMPERSONATE_URL", "")
-	cookie := "sk-ant-fake-cookie-value-1234567890"
-	u, out, prompts := fakeIO(
-		[]string{cookie, ""},
-		[]string{"socks5h://user:secretpass@127.0.0.1:1080"},
-	)
-	// Validation will fail (fake cookie / no network), but the UI flow
-	// up to validation is what we assert.
+	t.Setenv("CLAUDE_PROXY", "")
+	if err := transport.SaveProxy("socks5h://user:secretpass@127.0.0.1:1080"); err != nil {
+		t.Fatal(err)
+	}
+	cookie := "<redacted>"
+	u, out, prompts := fakeIO([]string{cookie, ""}, nil)
 	_ = setupWithIO("test", "", u)
 	s := out.String()
-	if len(*prompts) == 0 || !strings.Contains((*prompts)[0], "Proxy:") {
-		t.Fatalf("proxy must use the visible input path, prompts=%v", *prompts)
+	for _, pr := range *prompts {
+		if strings.Contains(pr, "Proxy:") {
+			t.Fatalf("setup must not ask proxy per account, prompts=%v", *prompts)
+		}
 	}
-	if !strings.Contains(s, "Cookie received (hidden,") {
-		t.Fatalf("missing cookie confirmation:\n%s", s)
+	if strings.Contains(s, cookie) || strings.Contains(s, "secretpass") {
+		t.Fatalf("secret printed:\n%s", s)
 	}
-	if strings.Contains(s, cookie) {
-		t.Fatal("cookie value printed")
-	}
-	if strings.Contains(s, "secretpass") || strings.Contains(s, "user:secretpass") {
-		t.Fatalf("proxy credentials printed:\n%s", s)
-	}
-	if !strings.Contains(s, "Proxy set: socks5h://127.0.0.1:1080") {
-		t.Fatalf("masked proxy not shown:\n%s", s)
-	}
-	if !strings.Contains(s, "socks5h://host:port") {
-		t.Fatalf("proxy format hint missing:\n%s", s)
+	if !strings.Contains(s, "Global proxy: socks5h://127.0.0.1:1080") {
+		t.Fatalf("masked global proxy not shown:\n%s", s)
 	}
 	for _, line := range strings.Split(s, "\n") {
 		if len([]rune(line)) > 44 {
@@ -98,11 +92,8 @@ func TestSetupNoCookie(t *testing.T) {
 func TestSetupBadProxy(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("CLAUDE_IMPERSONATE_URL", "")
-	u, out, _ := fakeIO(
-		[]string{"sk-ant-fake-cookie-value-1234567890", ""},
-		[]string{"ftp://user:secretpass@example.com:21"},
-	)
-	if err := setupWithIO("test", "", u); err == nil {
+	u, out, _ := fakeIO([]string{"fake-session", ""}, nil)
+	if err := setupWithIO("test", "ftp://user:secretpass@example.com:21", u); err == nil {
 		t.Fatal("expected bad proxy error")
 	}
 	s := out.String()
@@ -173,15 +164,15 @@ func TestSetupWarpAutoClearsStaleProxyAndSaves(t *testing.T) {
 	// Reachable WARP proxy endpoint (TCP answers; sidecar does egress).
 	t.Setenv("CLAUDE_WARP_PROXY", "socks5h://"+strings.TrimPrefix(warpSidecar.URL, "http://"))
 	t.Setenv("CLAUDE_PROXY", "")
-	// Stale saved proxy that used to defeat WARP.
+	// Saved global proxy; explicit --proxy off clears it once.
 	if err := transport.SaveProxy("http://127.0.0.1:9"); err != nil {
 		t.Fatal(err)
 	}
 	u, out, _ := fakeIO(
 		[]string{"sk-ant-fake-session", ""},
-		[]string{"", "auto"}, // no proxy, WARP auto
+		[]string{"auto"}, // WARP auto only; setup asks no proxy
 	)
-	if err := setupWithIO("", "", u); err != nil {
+	if err := setupWithIO("", "off", u); err != nil {
 		t.Fatalf("setup must save via WARP retry: %v\n%s", err, out.String())
 	}
 	if got := transport.ResolveProxy(""); got != "" {
@@ -204,7 +195,7 @@ func TestSetupWarpOnUnreachableClearError(t *testing.T) {
 	t.Setenv("CLAUDE_PROXY", "")
 	u, out, _ := fakeIO(
 		[]string{"sk-ant-fake-session", ""},
-		[]string{"", "on", ""}, // no proxy, WARP on, keep endpoint
+		[]string{"on", ""}, // WARP on, keep endpoint
 	)
 	err := setupWithIO("", "", u)
 	if err == nil || !strings.Contains(err.Error(), "WARP proxy unreachable") {

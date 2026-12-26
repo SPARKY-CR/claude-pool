@@ -152,6 +152,13 @@ func main() {
 		fmt.Print(commands.Help())
 		return
 	}
+	if len(rest) > 0 && rest[0] == "proxy" {
+		if err := commands.ProxyCommand(rest[1:], account); err != nil {
+			fmt.Fprintln(os.Stderr, commands.PlainError(err))
+			os.Exit(1)
+		}
+		return
+	}
 	if len(rest) > 0 && rest[0] == "backup" {
 		if err := commands.Backup(rest[1:]); err != nil {
 			fmt.Fprintln(os.Stderr, commands.PlainError(err))

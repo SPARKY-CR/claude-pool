@@ -72,6 +72,7 @@ func AccountsHealth(args []string, account, proxy string) error {
 		})
 	}
 	printBanner("Claude accounts", "Read-only check (organizations + bootstrap); no chat quota spent.")
+	fmt.Println("Global proxy:", disp(transport.ProxyStatus()))
 	if render.Width() < 100 {
 		for _, r := range results {
 			fmt.Printf("%s  %s\n", disp(r.Account), disp(r.Status))
@@ -103,7 +104,7 @@ func AccountsHealth(args []string, account, proxy string) error {
 		summary["ok"], summary["invalid"], summary["limited"],
 		summary["cloudflare"], summary["network"])
 	if summary["network"] > 0 {
-		fmt.Println("Network timeout reaching claude.ai: check connection/VPN, set a proxy in setup, or enable the sidecar: " + sidecarHintText())
+		fmt.Println("Network timeout reaching claude.ai: check connection/VPN, set the global proxy: claude proxy socks5h://host:port, or enable the sidecar: " + sidecarHintText())
 	}
 	if summary["cloudflare"] > 0 {
 		fmt.Println("Cloudflare-blocked: retry with --warp auto (local WARP proxy), --proxy socks5h://host:port or --impersonate http://127.0.0.1:8790")

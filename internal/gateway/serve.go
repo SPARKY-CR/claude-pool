@@ -79,6 +79,7 @@ func Serve(host, port, apiKey, proxy string) error {
 	} else {
 		rows = append(rows, [2]string{"Sidecar", "off (direct; enable: pip install 'curl_cffi==0.13.0')"})
 	}
+	rows = append(rows, [2]string{"Proxy", transport.ProxyStatus()})
 	rows = append(rows, [2]string{"WARP", transport.WarpStatus()})
 	model := config.Get("model")
 	if model == "" && len(accounts) > 0 {

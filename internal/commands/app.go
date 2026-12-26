@@ -73,9 +73,9 @@ Chat commands:
   /usage           Show usage and reset times
   /accounts        List accounts
   /accounts <name> Switch account
-  /proxy           Show proxy
-  /proxy <url>     Set proxy, e.g. /proxy socks5h://127.0.0.1:1080
-  /proxy off       Turn proxy off
+  /proxy           Show the global proxy (all accounts)
+  /proxy <url>     Set the global proxy, e.g. /proxy socks5h://127.0.0.1:1080
+  /proxy off       Turn the global proxy off
   /project [on|off]  Project agent mode in this folder
   /git             Git status and diff summary (read-only)
   /help            This help (alias /h)
@@ -84,7 +84,9 @@ Aliases: /n new, /m model, /s status, /h help, /q exit.
 Type / then Tab to complete a command.
 Multiline: end a line with \ to continue, or use /paste.
 Ctrl+C stops a reply; the app stays open.
-Setup:  claude setup (email read automatically; no name needed) [--proxy <url>] [--warp off|on|auto]
+Setup:  claude setup (email read automatically; no name needed) [--warp off|on|auto]
+Proxy:  claude proxy [<url>|off]   one global proxy for all accounts, set once
+        claude proxy --account NAME [<url>|off|clear]   override for one account
 Chat:   claude [--account main] [--proxy <url>] [--warp off|on|auto] [--style warm]
 Serve:  claude serve [--host 127.0.0.1] [--port 8787] [--allow-remote] [--impersonate http://127.0.0.1:8790] [--warp off|on|auto]
         Non-loopback --host is refused unless --allow-remote (plain HTTP: use a TLS proxy/SSH tunnel).
@@ -144,6 +146,7 @@ type App struct {
 	Account    string
 	CookieFile string
 	Proxy      string
+	ProxyRaw   string // explicit --proxy for this run (wins over per-account/global)
 	Style      string
 	Theme      string
 	Think      string
@@ -178,7 +181,7 @@ type App struct {
 }
 
 func New(account, cookieFile, proxy, style string) *App {
-	a := &App{Account: account, CookieFile: cookieFile, Proxy: transport.ResolveProxy(proxy)}
+	a := &App{Account: account, CookieFile: cookieFile, Proxy: transport.ResolveProxy(proxy), ProxyRaw: proxy}
 	a.Style = style
 	if a.Style == "" {
 		a.Style = config.Get("style")
@@ -263,7 +266,7 @@ func (a *App) connect(account string) error {
 	if err != nil {
 		return err
 	}
-	c, err := transport.New(cookie, a.Proxy)
+	c, err := transport.New(cookie, transport.ResolveAccountProxy(account, a.ProxyRaw))
 	if err != nil {
 		return err
 	}
@@ -499,42 +502,34 @@ func setupWithIO(account, proxy string, u *setupIO) error {
 		return fmt.Errorf("no cookie given")
 	}
 	u.println("")
-	u.println(render.Step(2, "Proxy (optional)", p, u.color))
+	u.println(render.Step(2, "Network", p, u.color))
 	imp := transport.ResolveImpersonate("")
-	// An explicit proxy (flag or typed here) wins over WARP. A
-	// blank answer means "no proxy" and must clear any stale
-	// saved proxy: before, blank left the old saved proxy in
-	// place, validation egressed through it, and the WARP
-	// auto-retry never ran (proxy wins), so setup failed with a
-	// Cloudflare block even after choosing WARP auto.
-	explicitProxy := proxy != "" && proxy != "off"
-	if imp != "" {
-		u.println(render.Hint("Impersonate sidecar is on: "+imp+" (proxy step skipped)", p, u.color, u.width)...)
-	} else if proxy == "" {
-		u.println(render.Hint("Format: socks5h://host:port or http://user:pass@host:port", p, u.color, u.width)...)
-		u.println(render.Hint("You can see what you type here. Press Enter for no proxy.", p, u.color, u.width)...)
-		proxy = strings.TrimSpace(u.readVisible("     Proxy: "))
-		if proxy == "" {
-			proxy = "off"
-		} else if proxy != "off" {
-			explicitProxy = true
-		}
-	}
+	// The proxy is global: set once with `claude proxy <url>`,
+	// used by every account. Setup never asks for it per
+	// account. An explicit --proxy here updates the global one.
 	if proxy != "" && proxy != "off" && !transport.ValidProxy(proxy) {
 		u.println(render.Bad("Bad proxy address: "+transport.MaskProxy(proxy), p, u.color, u.width)...)
 		u.println(render.Hint("Use socks5h://host:port or http://host:port, then run setup again.", p, u.color, u.width)...)
 		return fmt.Errorf("bad proxy address. Use socks5h://127.0.0.1:1080 or http://host:port")
 	}
-	if explicitProxy {
+	if proxy != "" {
 		config.LogSaveError("proxy setting", transport.SaveProxy(proxy))
-		u.println(render.OK("Proxy set: "+transport.MaskProxy(proxy), p, u.color))
-	} else if proxy == "off" {
-		config.LogSaveError("proxy setting", transport.SaveProxy("off"))
-		os.Setenv("CLAUDE_PROXY", "off")
-		u.println(render.OK("No proxy.", p, u.color))
+		if proxy == "off" {
+			os.Setenv("CLAUDE_PROXY", "off")
+		}
 	}
+	if imp != "" {
+		u.println(render.Hint("Impersonate sidecar is on: "+imp, p, u.color, u.width)...)
+	}
+	gp := transport.GlobalProxy()
+	if gp == "" {
+		u.println(render.OK("Global proxy: off", p, u.color))
+	} else {
+		u.println(render.OK("Global proxy: "+transport.MaskProxy(gp), p, u.color))
+	}
+	u.println(render.Hint("Set once for all accounts: claude proxy <url|off>", p, u.color, u.width)...)
 	warpMode, warpEndpoint := transport.ResolveWarp()
-	if proxy == "" || proxy == "off" {
+	if transport.GlobalProxy() == "" {
 		u.println(render.Hint("WARP egress: off = direct, on = always via WARP, auto = WARP only after a Cloudflare block.", p, u.color, u.width)...)
 		u.println(render.Hint("Needs a local WARP proxy ("+transport.MaskProxy(warpEndpoint)+"); on Termux keep off and use the WARP app VPN.", p, u.color, u.width)...)
 		answer := strings.ToLower(strings.TrimSpace(u.readVisible(fmt.Sprintf("     WARP (off/on/auto) [%s]: ", warpMode))))
@@ -550,11 +545,7 @@ func setupWithIO(account, proxy string, u *setupIO) error {
 		os.Setenv("CLAUDE_WARP", warpMode)
 		u.println(render.OK("WARP: "+disp(transport.WarpStatus()), p, u.color))
 		if warpMode != transport.WarpOff {
-			// WARP chosen with no explicit proxy: a stale saved
-			// proxy must not defeat it during validation.
-			config.LogSaveError("proxy setting", transport.SaveProxy("off"))
-			os.Setenv("CLAUDE_PROXY", "off")
-			proxy = "off"
+			proxy = "off" // validation goes direct/WARP, global proxy untouched
 			if !transport.WarpProxyReachable(warpEndpoint) {
 				u.println(render.Bad("WARP proxy not reachable: "+transport.MaskProxy(warpEndpoint), p, u.color, u.width)...)
 				u.println(render.Hint("warp-cli proxy mode uses socks5h://127.0.0.1:40000; wireproxy often socks5h://127.0.0.1:1081.", p, u.color, u.width)...)
@@ -589,7 +580,7 @@ func setupWithIO(account, proxy string, u *setupIO) error {
 			}
 		}
 	} else {
-		u.println(render.Hint("Proxy set, so WARP is not used (proxy wins).", p, u.color, u.width)...)
+		u.println(render.Hint("Global proxy set, so WARP is not used (proxy wins).", p, u.color, u.width)...)
 	}
 	u.println("")
 	u.println(render.Step(3, "Checking your account", p, u.color))
@@ -681,9 +672,9 @@ func setupWithIO(account, proxy string, u *setupIO) error {
 		u.println(render.Bad("Nothing was saved. Check the cookie and run setup again.", p, u.color, u.width)...)
 		return fmt.Errorf("no cookie saved")
 	}
-	proxyShown := "none"
-	if proxy != "" && proxy != "off" {
-		proxyShown = transport.MaskProxy(proxy)
+	proxyShown := "none (global)"
+	if gp := transport.GlobalProxy(); gp != "" {
+		proxyShown = transport.MaskProxy(gp) + " (global)"
 	}
 	if imp != "" {
 		proxyShown = "sidecar " + imp

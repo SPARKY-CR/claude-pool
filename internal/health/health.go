@@ -109,7 +109,7 @@ func RealProbe(proxy string) Probe {
 			res.Status, res.Reason = Classify(err)
 			return res
 		}
-		client, err := transport.New(cookie, transport.ResolveProxy(proxy))
+		client, err := transport.New(cookie, transport.ResolveAccountProxy(account, proxy))
 		if err != nil {
 			res.Status, res.Reason = Classify(err)
 			return res

@@ -19,7 +19,7 @@ func (rr *realRunner) client(account string) (*transport.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	proxy := transport.ResolveProxy(rr.proxy)
+	proxy := transport.ResolveAccountProxy(account, rr.proxy)
 	return transport.New(cookie, proxy)
 }
 

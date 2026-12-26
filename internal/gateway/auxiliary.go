@@ -29,6 +29,12 @@ import (
 // (title generation, summarization, compression) rather than a
 // user conversation turn.
 func isAuxiliary(req gwRequest) bool {
+	// An explicit session header is the caller asking for
+	// isolation: never divert it to the shared auxiliary
+	// conversation, whatever the system text contains.
+	if req.SessionID != "" {
+		return false
+	}
 	if len(req.Tools) > 0 || len(req.Turns) == 0 || len(req.Turns) > 3 {
 		return false
 	}
@@ -48,7 +54,11 @@ func isAuxiliary(req gwRequest) bool {
 	// the subject is the conversation itself; otherwise a plain
 	// chat turn is diverted to the auxiliary chat and never
 	// tracked as a session.
-	if auxSignal(strings.ToLower(req.System), false) {
+	// Only a short system prompt can be a side-call instruction.
+	// A long system document (file listings, docs) that merely
+	// contains words like "SUMMARY" and "context" is an ordinary
+	// agent prompt, not a summarization request.
+	if len(req.System) <= 4000 && auxSignal(strings.ToLower(req.System), false) {
 		return true
 	}
 	return auxSignal(strings.ToLower(userText.String()), true)

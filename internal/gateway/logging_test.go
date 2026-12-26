@@ -117,18 +117,19 @@ func TestIsAuxiliary(t *testing.T) {
 	}
 }
 
-// Auxiliary title calls reuse one conversation and never overwrite
-// the real session, even with the same session header.
+// Auxiliary title calls (no explicit session header) reuse one
+// conversation and never overwrite the real session. An explicit
+// X-Session-Id is never auxiliary (session isolation).
 func TestAuxiliaryReuseAndSessionProtection(t *testing.T) {
 	setupHome(t, "a1")
 	fr := &fakeRunner{replies: []string{"answer", "My Title", "Other Title", "next answer"}}
 	srv, logs := logServer(fr)
 
 	postSession(t, srv, "s1", `{"messages":[{"role":"user","content":"hi"}]}`)
-	// Title call with the same session header but different history.
-	postSession(t, srv, "s1", `{"messages":[{"role":"system","content":"Generate a short title for this conversation."},`+
+	// Title calls carry no session header.
+	postSession(t, srv, "", `{"messages":[{"role":"system","content":"Generate a short title for this conversation."},`+
 		`{"role":"user","content":"hi / answer"}]}`)
-	postSession(t, srv, "s1", `{"messages":[{"role":"system","content":"Generate a short title for this conversation."},`+
+	postSession(t, srv, "", `{"messages":[{"role":"system","content":"Generate a short title for this conversation."},`+
 		`{"role":"user","content":"another excerpt"}]}`)
 	// Main conversation still deltas into its own chat.
 	postSession(t, srv, "s1", `{"messages":[{"role":"user","content":"hi"},`+
